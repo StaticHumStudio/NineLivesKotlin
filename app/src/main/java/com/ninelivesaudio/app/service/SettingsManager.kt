@@ -52,6 +52,17 @@ internal fun legacyCleanupFailureMessage(deleted: Boolean): String? =
             "authoritative, so this is not fatal — cleanup will retry on the next load."
     }
 
+/**
+ * [snapshot] with the playback speed taken from [latest].
+ *
+ * For code that writes back a whole settings copy taken earlier (a failed
+ * login's rollback, the startup library repair). The listener's speed is
+ * saved in the background whenever it changes, so a copy taken a moment ago
+ * can hold an older speed. Every other field of [snapshot] is kept exactly.
+ */
+internal fun keepingLatestPlaybackSpeed(snapshot: AppSettings, latest: AppSettings): AppSettings =
+    snapshot.copy(playbackSpeed = latest.playbackSpeed)
+
 internal fun shouldImportLegacySettings(encryptedSettingsJson: String?): Boolean =
     encryptedSettingsJson == null
 

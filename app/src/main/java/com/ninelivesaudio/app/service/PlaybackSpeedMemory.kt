@@ -21,10 +21,13 @@ import kotlinx.coroutines.launch
  * only re-checks what is already playing and must never write a downgrade
  * over the stored choice.
  *
- * Writes only real changes. A repeat of the last known speed, or a value that
- * is not a finite speed inside the engine range, is dropped. Each change goes
- * to one background writer that saves only the latest value, so a listener
- * flicking through five speeds costs at most two writes, never five.
+ * Writes only real changes. A repeat of the last known speed is dropped. A
+ * request that is not a finite number (NaN or infinity from a misbehaving
+ * controller) is garbage, not a pick: it plays at whatever the clamp says but
+ * is never saved and never cancels the restore. An out-of-range finite request
+ * IS a pick, and saves the clamped value (5.0 saves 3.0). Each change goes to
+ * one background writer. Picks that arrive while a write is in flight collapse
+ * to the newest, so only that one is written after it.
  *
  * Android-free so it runs as a plain unit test.
  */
@@ -50,9 +53,23 @@ internal class PlaybackSpeedMemory(
     val needsRestore: Boolean
         @Synchronized get() = !settled
 
-    /** A listener chose [speed], already clamped to what this install plays. */
+    /**
+     * A listener asked for [requested]. Returns the speed to play, which is
+     * [clamp] applied to the request, and remembers it if the request was a
+     * real pick.
+     *
+     * Takes the raw request and the clamp together on purpose. The clamp turns
+     * NaN into a finite 1.0, so judging the clamped value alone would save
+     * that 1.0 over the listener's real preference.
+     */
     @Synchronized
-    fun onListenerSpeed(speed: Float) {
+    fun onListenerRequest(requested: Float, clamp: (Float) -> Float): Float {
+        val applied = clamp(requested)
+        if (requested.isFinite()) remember(applied)
+        return applied
+    }
+
+    private fun remember(speed: Float) {
         if (!isStorable(speed)) return
         settled = true
         if (speed == lastKnown) return

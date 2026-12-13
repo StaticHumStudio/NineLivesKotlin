@@ -1247,13 +1247,13 @@ class PlaybackManager @Inject constructor(
             // Every media-session controller goes through the wrapper, so the
             // entitlement clamp has to live there too, not only in setSpeed().
             wrapper.speedClamp = { requested ->
-                val allowed = clampSpeed(requested)
+                // Clamped and remembered in one step, same as a pick from the
+                // in-app control. A NaN request plays at 1.0 but is not saved.
+                val allowed = speedMemory.onListenerRequest(requested, ::clampSpeed)
                 // Publish it. A session controller never calls setSpeed(), so
                 // without this _speed drifts from the actual player and any
                 // later comparison against it is comparing to a lie.
                 _speed.value = allowed
-                // And remember it, same as a pick from the in-app control.
-                speedMemory.onListenerSpeed(allowed)
                 allowed
             }
             chapterPlayer = wrapper
@@ -3140,10 +3140,9 @@ class PlaybackManager @Inject constructor(
     }
 
     fun setSpeed(speed: Float) {
-        val allowed = clampSpeed(speed)
+        val allowed = speedMemory.onListenerRequest(speed, ::clampSpeed)
         _speed.value = allowed
         exoPlayer?.playbackParameters = PlaybackParameters(allowed)
-        speedMemory.onListenerSpeed(allowed)
     }
 
     /**
@@ -3165,7 +3164,16 @@ class PlaybackManager @Inject constructor(
         } ?: return
         if (settingsManager.storageUnavailable.value) return
         val saved = speedMemory.restoreFrom(settingsManager.currentSettings.playbackSpeed) ?: return
-        _speed.value = clampSpeed(saved)
+        val restored = clampSpeed(saved)
+        _speed.value = restored
+        // The player too, not only _speed. The entitlement applier reads the
+        // player's speed first, and it can fire in the suspensions between
+        // here and the load's own speed assignment (artwork, track durations).
+        // Without this it would read the old 1.0 and write it back over the
+        // restore for the rest of the launch. Safe: this only runs inside a
+        // load, after that load stopped and cleared the player, so nothing
+        // audible is playing when the speed changes.
+        exoPlayer?.playbackParameters = PlaybackParameters(restored)
     }
 
     /**

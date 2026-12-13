@@ -1,5 +1,6 @@
 package com.ninelivesaudio.app.service
 
+import com.ninelivesaudio.app.entitlement.FreeTier
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -50,6 +51,14 @@ class PlaybackSpeedMemoryTest {
         suspend fun nextWrite(): Float = withTimeout(5_000) { writes.receive() }
 
         /**
+         * A request as PlaybackManager makes it: the raw value plus the real
+         * clamp (FreeTier.effectiveSpeed, which is what clampSpeed calls), so
+         * the clamp-then-remember order is the production one.
+         */
+        fun pick(requested: Float, isUnlocked: Boolean = false): Float =
+            memory.onListenerRequest(requested) { FreeTier.effectiveSpeed(it, isUnlocked) }
+
+        /**
          * Proves nothing else was written before this point. First lets any
          * queued write run (the test runs on one thread, so yielding is enough)
          * and checks none arrived. Then a fresh, distinct change must be the
@@ -58,31 +67,56 @@ class PlaybackSpeedMemoryTest {
         suspend fun assertNoWriteBefore(sentinel: Float) {
             repeat(20) { yield() }
             assertTrue("unexpected write", writes.tryReceive().isFailure)
-            memory.onListenerSpeed(sentinel)
+            pick(sentinel)
             assertEquals(sentinel, nextWrite(), 0.0f)
         }
     }
 
     @Test
     fun `a new speed is saved`() = withMemory {
-        memory.onListenerSpeed(1.5f)
+        pick(1.5f)
         assertEquals(1.5f, nextWrite(), 0.0f)
     }
 
     @Test
     fun `the same speed twice is saved once`() = withMemory {
-        memory.onListenerSpeed(1.5f)
+        pick(1.5f)
         assertEquals(1.5f, nextWrite(), 0.0f)
-        memory.onListenerSpeed(1.5f)
+        pick(1.5f)
         assertNoWriteBefore(2.0f)
     }
 
     @Test
-    fun `invalid speeds are never saved and do not count as a pick`() = withMemory {
-        listOf(Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY, 0.1f, 8.0f)
-            .forEach(memory::onListenerSpeed)
+    fun `non-finite requests play at normal speed but are never saved and do not count as a pick`() = withMemory {
+        listOf(false, true).forEach { unlocked ->
+            listOf(Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY).forEach { bad ->
+                assertEquals(1.0f, pick(bad, unlocked), 0.0f)
+            }
+        }
         assertTrue(memory.needsRestore)
         assertNoWriteBefore(1.25f)
+    }
+
+    /**
+     * The reviewed bug: saved 1.75x, cold start, a controller sends NaN before
+     * the first book loads. Playback at 1.0 is right, but the saved 1.75 must
+     * survive and still be restored.
+     */
+    @Test
+    fun `a garbage request before the first load does not cancel the restore`() = withMemory {
+        assertEquals(1.0f, pick(Float.NaN, isUnlocked = true), 0.0f)
+        assertEquals(1.75f, memory.restoreFrom(1.75)!!, 0.0f)
+        assertNoWriteBefore(2.0f)
+    }
+
+    /** A finite request past the engine range is a real pick of the nearest end. */
+    @Test
+    fun `an out-of-range request saves the clamped speed`() = withMemory {
+        assertEquals(3.0f, pick(5.0f), 0.0f)
+        assertEquals(3.0f, nextWrite(), 0.0f)
+        assertEquals(0.5f, pick(0.1f), 0.0f)
+        assertEquals(0.5f, nextWrite(), 0.0f)
+        assertFalse(memory.needsRestore)
     }
 
     @Test
@@ -97,10 +131,10 @@ class PlaybackSpeedMemoryTest {
                 }
             },
         ) {
-            memory.onListenerSpeed(1.5f)
+            pick(1.5f)
             withTimeout(5_000) { firstStarted.await() }
-            memory.onListenerSpeed(2.0f)
-            memory.onListenerSpeed(2.5f)
+            pick(2.0f)
+            pick(2.5f)
             release.complete(Unit)
             assertEquals(1.5f, nextWrite(), 0.0f)
             assertEquals(2.5f, nextWrite(), 0.0f)
@@ -112,9 +146,9 @@ class PlaybackSpeedMemoryTest {
     fun `a failed save is reported and later changes still save`() = withMemory(
         write = { speed -> if (speed == 1.5f) error("disk full") },
     ) {
-        memory.onListenerSpeed(1.5f)
+        pick(1.5f)
         withTimeout(5_000) { while (failures.isEmpty()) yield() }
-        memory.onListenerSpeed(2.0f)
+        pick(2.0f)
         assertEquals(2.0f, nextWrite(), 0.0f)
         assertEquals(1, failures.size)
     }
@@ -127,13 +161,13 @@ class PlaybackSpeedMemoryTest {
         assertNull(memory.restoreFrom(2.0))
         // Restoring is not a change, so playing on at the restored speed
         // costs no write.
-        memory.onListenerSpeed(1.75f)
+        pick(1.75f)
         assertNoWriteBefore(1.0f)
     }
 
     @Test
     fun `a pick made this launch wins over the saved speed`() = withMemory {
-        memory.onListenerSpeed(1.25f)
+        pick(1.25f)
         assertNull(memory.restoreFrom(2.0))
         assertEquals(1.25f, nextWrite(), 0.0f)
     }

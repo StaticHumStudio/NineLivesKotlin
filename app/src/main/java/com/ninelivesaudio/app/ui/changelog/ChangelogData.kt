@@ -16,8 +16,34 @@ object ChangelogData {
 
     val releases = listOf(
         ChangelogRelease(
-            version = "2.2.0",
+            version = "2.2.1",
             dateLabel = "Current",
+            sections = listOf(
+                ChangelogSection(
+                    header = "New",
+                    entries = listOf(
+                        "Every playback speed is free. No unlock needed.",
+                        "The speed picker goes up to 3.0x.",
+                    ),
+                ),
+                ChangelogSection(
+                    header = "Improved",
+                    entries = listOf(
+                        "Your speed is remembered after you close the app.",
+                        "A trial ending no longer changes the speed you are listening at.",
+                    ),
+                ),
+                ChangelogSection(
+                    header = "Fixed",
+                    entries = listOf(
+                        "A bad speed command from a car or headset no longer risks a crash.",
+                    ),
+                ),
+            ),
+        ),
+        ChangelogRelease(
+            version = "2.2.0",
+            dateLabel = "November 17, 2026",
             sections = listOf(
                 ChangelogSection(
                     header = "New",

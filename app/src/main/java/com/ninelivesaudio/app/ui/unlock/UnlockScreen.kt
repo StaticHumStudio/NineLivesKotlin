@@ -392,16 +392,21 @@ private fun ArchiveCard(content: @Composable androidx.compose.foundation.layout.
 private val UNLOCK_BENEFITS = listOf(
     // "Every playback speed" led this list until 2026-12-13, when every speed
     // went free. See FreeTier.SPEEDS.
-    "Unlimited offline books, and the download queue",
+    //
+    // The sleep timer leads because every listener uses it, local folders or
+    // server. Offline books come second: led with, the unlock read as a
+    // server-only tier to someone who only plays local files. Same order as
+    // the store listing.
     "Full sleep timer control, including custom durations",
+    "Unlimited offline books, and the download queue",
     "Silence skipping",
     "Equalizer and volume boost",
     "Auto-rewind on resume",
     // These three were rewritten 2026-08-15/16 as free gained ground. An unlock
     // list that sells something the reader already has is worse than a short
     // list: it reads as a con the moment they notice.
-    "The AMOLED and Candlelight themes",          // NOIR and BRIGHT are free
     "Series, author and genre grouping",          // every sort order is free
+    "The AMOLED and Candlelight themes",          // NOIR and BRIGHT are free
     "The Archive Shelf, and Dossier reports beyond 30 days",
 ) + if (BuildConfig.WIDGETS_ENABLED) listOf(WidgetCopy.UNLOCK_BENEFIT) else emptyList()
 

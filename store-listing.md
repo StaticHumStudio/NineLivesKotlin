@@ -82,7 +82,7 @@ v2.2.1
 
 Every playback speed is now free, and the picker goes up to 3.0x. No unlock needed. Your speed is remembered when you close the app, and a trial ending no longer changes the speed you are listening at.
 
-The paid unlock still opens unlimited offline books, the full sleep timer, silence skipping, the equalizer, auto-rewind, two more themes, grouping, and the Archive Shelf. Nothing was taken from anyone who already bought it.
+The paid unlock still opens the full sleep timer, unlimited offline Audiobookshelf books, silence skipping, the equalizer, auto-rewind, grouping, two more themes, and the Archive Shelf. Nothing was taken from anyone who already bought it.
 
 v2.2.0
 

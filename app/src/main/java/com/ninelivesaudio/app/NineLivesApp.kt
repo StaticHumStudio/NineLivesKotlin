@@ -232,7 +232,7 @@ class NineLivesApp : Application(), ImageLoaderFactory {
                 .collect {
                     downloadManager.resolveSlotAfterEntitlementDrop()
                     // Revocation has to reach the LIVE player too. Without this
-                    // a downgrade mid-book leaves premium speed, EQ, boost and
+                    // a downgrade mid-book leaves premium EQ, boost and
                     // silence skipping running until the next load. Rendering
                     // parameters only, never a seek.
                     playbackManager.applyEntitlementToActivePlayback()

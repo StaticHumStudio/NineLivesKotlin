@@ -339,9 +339,9 @@ private fun BenefitsCard() {
         Spacer(modifier = Modifier.height(4.dp))
 
         Text(
-            text = "Free keeps full playback, your local folders, your Audiobookshelf " +
-                "server, chapters and bookmarks. One downloaded book at a time, " +
-                "1.0x speed, and a 30 minute sleep timer.",
+            text = "Free keeps full playback at any speed, your local folders, your " +
+                "Audiobookshelf server, chapters and bookmarks. One downloaded book " +
+                "at a time and a 30 minute sleep timer.",
             style = MaterialTheme.typography.bodySmall,
             color = NineLivesTheme.colors.archiveTextMuted,
         )
@@ -390,7 +390,8 @@ private fun ArchiveCard(content: @Composable androidx.compose.foundation.layout.
  * Plain language on purpose. This is the part people are paying for.
  */
 private val UNLOCK_BENEFITS = listOf(
-    "Every playback speed, 0.5x to 3.0x",
+    // "Every playback speed" led this list until 2026-12-13, when every speed
+    // went free. See FreeTier.SPEEDS.
     "Unlimited offline books, and the download queue",
     "Full sleep timer control, including custom durations",
     "Silence skipping",

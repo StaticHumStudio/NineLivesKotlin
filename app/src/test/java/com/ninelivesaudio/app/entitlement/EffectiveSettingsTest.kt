@@ -46,11 +46,17 @@ class EffectiveSettingsTest {
 
     // ─── Free clamps every gated value ────────────────────────────────────────
 
+    /**
+     * Speed is free as of 2026-12-13. A downgrade keeps the stored speed while
+     * the other premium settings in the same copy still clamp.
+     */
     @Test
-    fun `free is pinned to normal speed`() {
+    fun `free keeps its speed while the rest still clamps`() {
         val effective = EffectiveSettings.normalize(premium, EntitlementState.FREE)
 
-        assertEquals(EffectiveSettings.FREE_SPEED, effective.playbackSpeed, 0.0)
+        assertEquals(2.0, effective.playbackSpeed, 0.0)
+        assertFalse(effective.eqEnabled)
+        assertFalse(effective.skipSilenceEnabled)
     }
 
     /**

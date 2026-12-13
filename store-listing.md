@@ -40,7 +40,7 @@ ARCHIVE SHELF
 Remove a folder and Nine Lives keeps the cover and your listening history on an Archive shelf, so a book you finished never just vanishes. Re-add the folder and it comes right back, or delete it for good whenever you want.
 
 PLAYBACK
-Background audio that keeps playing with the screen off. Full media notification with play/pause, skip, seek bar, and cover art. Lock-screen controls and audio focus that pauses for calls. The unlock adds every playback speed from 0.5x to 3.0x, silence skipping, volume boost for quiet recordings, a 5-band equalizer, and Android Auto.
+Background audio that keeps playing with the screen off. Full media notification with play/pause, skip, seek bar, and cover art. Lock-screen controls and audio focus that pauses for calls. Every playback speed from 0.5x to 3.0x is free. The unlock adds silence skipping, volume boost for quiet recordings, a 5-band equalizer, and Android Auto.
 
 CHAPTERS & PROGRESS
 Navigate by chapter with a chapter-level seek bar and markers. Your position is saved locally; with a server it syncs both ways, backed by an offline queue that flushes automatically when you reconnect.
@@ -67,7 +67,7 @@ NO AI, NOTHING PHONES HOME
 No AI features, no chatbot, no summarizer, and nothing that ships your listening anywhere to build one. Nine Lives reads your files and plays them. That is the whole product.
 
 FREE AND UNLOCKED
-Nine Lives is free to use: full playback, your local folders, your Audiobookshelf server, chapters, bookmarks, sleep timer. The free version keeps one downloaded book at a time, standard 1.0x speed, and a 30-minute sleep timer. A single one-time unlock removes those limits forever ... every speed, unlimited offline books, full timer control. No subscription, no ads either way. If you bought Nine Lives when it was a paid app, you already have everything. Nothing is taken away.
+Nine Lives is free to use: full playback at any speed, your local folders, your Audiobookshelf server, chapters, bookmarks, sleep timer. The free version keeps one downloaded book at a time and a 30-minute sleep timer. A single one-time unlock removes those limits forever ... unlimited offline books, full timer control. No subscription, no ads either way. If you bought Nine Lives when it was a paid app, you already have everything. Nothing is taken away.
 
 PRIVACY FIRST
 No analytics, no tracking, no ads. Local libraries never leave your device. In server mode, your data stays between you and your server ... Static Hum Studio runs no servers of its own. Crash reports and feedback are opt-in and go through your email client. Credentials are encrypted with AES-256-GCM.

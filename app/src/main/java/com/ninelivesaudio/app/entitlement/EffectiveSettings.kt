@@ -9,9 +9,9 @@ import com.ninelivesaudio.app.domain.model.ThemeMode
  * ## Why a layer instead of gating at each call site
  *
  * Gating in the UI alone leaves every stored premium value live in the engine.
- * A user who set 2.0x speed while unlocked, then lost entitlement, would keep
- * hearing 2.0x with a greyed control that says 1.0x. The layer makes the engine
- * and the UI agree without either one lying.
+ * A user who turned the equalizer on while unlocked, then lost entitlement,
+ * would keep hearing it behind a greyed control that says it is off. The layer
+ * makes the engine and the UI agree without either one lying.
  *
  * ## Two rules that are not negotiable
  *
@@ -30,7 +30,11 @@ import com.ninelivesaudio.app.domain.model.ThemeMode
  */
 object EffectiveSettings {
 
-    /** Free tier plays at normal speed only. */
+    /**
+     * Normal speed. Where a speed lands if [FreeTier.SPEEDS] ever stops
+     * covering it. Every speed is free as of 2026-12-13, so today nothing
+     * lands here.
+     */
     const val FREE_SPEED = 1.0
 
     /** Free tier gets one sleep-timer preset, and this is it. */
@@ -40,8 +44,14 @@ object EffectiveSettings {
         if (entitlement.isUnlocked) return stored
 
         return stored.copy(
-            // Speed. The stored value survives for when they unlock.
-            playbackSpeed = FREE_SPEED,
+            // Speed. Free as of 2026-12-13, so an in-range stored speed passes
+            // through untouched and a trial ending mid-book never changes what
+            // the user hears. Still asks FreeTier, so re-gating is one edit.
+            playbackSpeed = if (FreeTier.allowsSpeed(stored.playbackSpeed.toFloat(), isUnlocked = false)) {
+                stored.playbackSpeed
+            } else {
+                FREE_SPEED
+            },
 
             // Auto-rewind on resume. Defaults to true in AppSettings, so this is
             // a real downgrade rather than a no-op: free resumes exactly where

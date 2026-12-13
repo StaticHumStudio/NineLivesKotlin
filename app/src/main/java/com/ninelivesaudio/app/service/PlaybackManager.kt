@@ -20,8 +20,8 @@ import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import android.media.MediaMetadataRetriever
 import androidx.media3.exoplayer.ExoPlayer
-import com.ninelivesaudio.app.entitlement.EffectiveSettings
 import com.ninelivesaudio.app.entitlement.EffectiveSettingsRepository
+import com.ninelivesaudio.app.entitlement.FreeTier
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
 import com.ninelivesaudio.app.data.local.dao.AudioBookDao
@@ -3131,11 +3131,7 @@ class PlaybackManager @Inject constructor(
      * and the notification never call setSpeed at all.
      */
     private fun clampSpeed(speed: Float): Float =
-        if (effectiveSettings.isUnlockedNow) {
-            speed.coerceIn(0.5f, 3.0f)
-        } else {
-            EffectiveSettings.FREE_SPEED.toFloat()
-        }
+        FreeTier.effectiveSpeed(speed, effectiveSettings.isUnlockedNow)
 
     /**
      * Media3's built-in silence trimming.
@@ -3202,8 +3198,9 @@ class PlaybackManager @Inject constructor(
      * Push effective settings onto the LIVE player after an entitlement change.
      *
      * Without this a revocation only takes effect at the next load, so someone
-     * who lost entitlement mid-book keeps premium speed, EQ, boost and silence
-     * skipping for the rest of that book.
+     * who lost entitlement mid-book keeps premium EQ, boost and silence
+     * skipping for the rest of that book. Speed is free (2026-12-13), so the
+     * live speed is checked against [FreeTier] and keeps playing as it was.
      *
      * Touches only rendering parameters. Speed, EQ, boost and silence trimming
      * all change what comes out of the speaker, never where the playhead is, so
@@ -3216,6 +3213,7 @@ class PlaybackManager @Inject constructor(
 
         ActivePlaybackEntitlementApplier.apply(
             settings = effective,
+            isUnlocked = effectiveSettings.isUnlockedNow,
             target = object : ActivePlaybackRenderTarget {
                 override var speed: Float
                     get() = exoPlayer?.playbackParameters?.speed ?: _speed.value

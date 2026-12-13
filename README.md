@@ -7,8 +7,8 @@ There is no "normal mode." The vault is the app. The app is the vault.
 **v2.2.0 | Android 11+ (API 30) | Kotlin 2.2.10 | Jetpack Compose | Material 3**
 
 Free, with a single one-time in-app unlock. The free tier plays everything, with
-no time limit and no ads: your local folders, your Audiobookshelf server,
-chapters, bookmarks, and a sleep timer. The unlock opens every playback speed,
+no time limit and no ads, at any playback speed: your local folders, your
+Audiobookshelf server, chapters, bookmarks, and a sleep timer. The unlock opens
 unlimited offline books, full sleep-timer control, silence skipping, the
 equalizer, every theme, and the Nightwatch Dossier. Anyone who bought the app
 while it was paid keeps everything, permanently.

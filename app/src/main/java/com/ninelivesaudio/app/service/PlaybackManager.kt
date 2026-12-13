@@ -1156,6 +1156,9 @@ class PlaybackManager @Inject constructor(
         private const val ARTWORK_MAX_DIMENSION = 512
         private const val ARTWORK_MAX_EMBED_BYTES = 300 * 1024
         private const val ARTWORK_MIN_JPEG_QUALITY = 50
+        // How long a cold-start load waits for settings before giving up on
+        // restoring the saved speed for this load.
+        private const val SPEED_RESTORE_WAIT_MS = 2_000L
     }
 
     private val syncManager: SyncManager get() = syncManagerLazy.get()
@@ -1249,6 +1252,8 @@ class PlaybackManager @Inject constructor(
                 // without this _speed drifts from the actual player and any
                 // later comparison against it is comparing to a lie.
                 _speed.value = allowed
+                // And remember it, same as a pick from the in-app control.
+                speedMemory.onListenerSpeed(allowed)
                 allowed
             }
             chapterPlayer = wrapper
@@ -1625,6 +1630,20 @@ class PlaybackManager @Inject constructor(
 
     private val _speed = MutableStateFlow(1.0f)
     val speed: StateFlow<Float> = _speed.asStateFlow()
+
+    // The listener's speed, saved across launches. Fed by setSpeed() and the
+    // MediaSession clamp, restored once per launch in loadAudioBookOwned.
+    // Declared after [scope] on purpose: property initializers run in order.
+    private val speedMemory = PlaybackSpeedMemory(
+        scope = scope,
+        write = { speed ->
+            val stored = speed.toDouble()
+            settingsManager.updateSettings { latest ->
+                if (latest.playbackSpeed == stored) latest else latest.copy(playbackSpeed = stored)
+            }
+        },
+        onWriteFailed = { e -> Log.w(TAG, "Could not save playback speed", e) },
+    )
 
     private val _volume = MutableStateFlow(0.8f)
     val volume: StateFlow<Float> = _volume.asStateFlow()
@@ -2094,6 +2113,9 @@ class PlaybackManager @Inject constructor(
                     throw cancellation
                 } catch (_: Exception) {}
             }
+            // Before the speed is applied to the player below, so a cold start
+            // plays at the listener's saved speed from the first sample.
+            restoreSavedSpeedOnce()
             if (!playbackLoadOwner.isCurrent(loadRequest)) return false
 
             val resolvedPosition = startPosition
@@ -3121,6 +3143,29 @@ class PlaybackManager @Inject constructor(
         val allowed = clampSpeed(speed)
         _speed.value = allowed
         exoPlayer?.playbackParameters = PlaybackParameters(allowed)
+        speedMemory.onListenerSpeed(allowed)
+    }
+
+    /**
+     * Puts back the speed saved in an earlier launch, once per launch and
+     * before the first audio plays.
+     *
+     * Waits briefly for settings to finish loading. If they cannot be read,
+     * or the wait runs out, nothing is applied and the next load tries again.
+     * Skipped for good once the listener picks a speed in this launch.
+     *
+     * The saved value goes through the same entitlement clamp as everything
+     * else, and the clamped result is never written back, so a stored choice
+     * is never wiped by a downgrade.
+     */
+    private suspend fun restoreSavedSpeedOnce() {
+        if (!speedMemory.needsRestore) return
+        withTimeoutOrNull(SPEED_RESTORE_WAIT_MS) {
+            settingsManager.isLoaded.first { it }
+        } ?: return
+        if (settingsManager.storageUnavailable.value) return
+        val saved = speedMemory.restoreFrom(settingsManager.currentSettings.playbackSpeed) ?: return
+        _speed.value = clampSpeed(saved)
     }
 
     /**

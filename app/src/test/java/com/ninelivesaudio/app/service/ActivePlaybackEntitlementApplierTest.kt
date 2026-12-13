@@ -22,9 +22,9 @@ class ActivePlaybackEntitlementApplierTest {
         )
         assertFalse(expired.isUnlocked)
         val effective = EffectiveSettings.normalize(
-            // Stored speed is the 1.0 default on purpose: the live speed is
-            // never written back to settings, so applying the stored value
-            // would drop the listener to 1.0x mid-chapter.
+            // Stored speed is the 1.0 default on purpose: the saved copy can
+            // lag a fresh pick, so an applier that read it instead of the
+            // live speed would drop the listener to 1.0x mid-chapter.
             AppSettings(
                 eqEnabled = true,
                 volumeBoostGain = 800,

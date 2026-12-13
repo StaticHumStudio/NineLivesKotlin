@@ -155,8 +155,13 @@ object FreeTier {
      * controller, and the downgrade applier, so none of them can disagree
      * about what a free install hears. Falls back to normal speed if a speed
      * is ever gated again.
+     *
+     * A non-finite request (NaN or infinity, which a misbehaving controller
+     * can send) plays at normal speed, locked or unlocked. NaN slips through
+     * coerceIn untouched, and Media3's PlaybackParameters throws on it.
      */
     fun effectiveSpeed(requested: Float, isUnlocked: Boolean): Float {
+        if (!requested.isFinite()) return EffectiveSettings.FREE_SPEED.toFloat()
         val supported = requested.coerceIn(MIN_SPEED, MAX_SPEED)
         return if (allowsSpeed(supported, isUnlocked)) supported else EffectiveSettings.FREE_SPEED.toFloat()
     }

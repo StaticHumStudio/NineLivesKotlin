@@ -32,8 +32,8 @@ object EffectiveSettings {
 
     /**
      * Normal speed. Where a speed lands if [FreeTier.SPEEDS] ever stops
-     * covering it. Every speed is free as of 2026-12-13, so today nothing
-     * lands here.
+     * covering it, and where an invalid (non-finite) speed lands for anyone.
+     * Every finite speed is free as of 2026-12-13.
      */
     const val FREE_SPEED = 1.0
 
@@ -45,8 +45,10 @@ object EffectiveSettings {
 
         return stored.copy(
             // Speed. Free as of 2026-12-13, so an in-range stored speed passes
-            // through untouched and a trial ending mid-book never changes what
-            // the user hears. Still asks FreeTier, so re-gating is one edit.
+            // through untouched. Still asks FreeTier, so re-gating is one edit.
+            // This copy is not what the listener hears mid-book: the live
+            // player keeps its own speed (see ActivePlaybackEntitlementApplier)
+            // and the stored one is only read back on a fresh launch.
             playbackSpeed = if (FreeTier.allowsSpeed(stored.playbackSpeed.toFloat(), isUnlocked = false)) {
                 stored.playbackSpeed
             } else {

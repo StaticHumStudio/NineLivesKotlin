@@ -41,6 +41,7 @@ import com.ninelivesaudio.app.ui.components.BookCoverImage
 import com.ninelivesaudio.app.domain.model.Bookmark
 import com.ninelivesaudio.app.domain.model.Chapter
 import com.ninelivesaudio.app.ui.components.ContainmentFrame
+import com.ninelivesaudio.app.ui.components.chapterListLabel
 import com.ninelivesaudio.app.ui.components.FluorescentSquareProgress
 import com.ninelivesaudio.app.domain.util.toClockString
 import com.ninelivesaudio.app.ui.copy.unhinged.catalog.BookWhisperCatalog
@@ -618,7 +619,7 @@ private fun ChapterSheet(
         ) {
             itemsIndexed(chapters) { index, chapter ->
                 Text(
-                    text = "${index + 1}. ${chapter.title}",
+                    text = chapterListLabel(index, chapter.title),
                     style = MaterialTheme.typography.bodyMedium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,

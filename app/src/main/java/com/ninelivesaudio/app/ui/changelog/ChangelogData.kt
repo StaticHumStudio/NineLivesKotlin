@@ -33,6 +33,12 @@ object ChangelogData {
                         "A trial ending no longer changes the speed you are listening at.",
                     ),
                 ),
+                ChangelogSection(
+                    header = "Fixed",
+                    entries = listOf(
+                        "Chapter lists no longer repeat the chapter number.",
+                    ),
+                ),
             ),
         ),
         ChangelogRelease(

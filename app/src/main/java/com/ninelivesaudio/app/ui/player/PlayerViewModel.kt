@@ -91,7 +91,7 @@ class PlayerViewModel @Inject constructor(
     val uiState: StateFlow<UiState> = _uiState.asStateFlow()
     private val bookmarkPublication = BookmarkPublication()
 
-    val speedOptions = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f)
+    val speedOptions = SPEED_OPTIONS
     val sleepTimerOptions = listOf<Int?>(null, 5, 10, 15, 30, 45, 60)
 
     init {
@@ -447,4 +447,16 @@ class PlayerViewModel @Inject constructor(
 
     fun cancelSleepTimer() = sleepTimerManager.cancel()
 
+    companion object {
+        /**
+         * The speeds the in-app picker offers, 0.5x to 3.0x in quarter steps,
+         * matching the engine range (FreeTier.MIN_SPEED to MAX_SPEED) and the
+         * store listing. FreeTierTest walks this list, so a new option is
+         * checked against the free tier automatically.
+         */
+        val SPEED_OPTIONS: List<Float> = listOf(
+            0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f,
+            2.0f, 2.25f, 2.5f, 2.75f, 3.0f,
+        )
+    }
 }

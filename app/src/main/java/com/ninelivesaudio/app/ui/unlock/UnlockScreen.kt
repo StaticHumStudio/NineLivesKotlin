@@ -339,9 +339,9 @@ private fun BenefitsCard() {
         Spacer(modifier = Modifier.height(4.dp))
 
         Text(
-            text = "Free keeps full playback, your local folders, your Audiobookshelf " +
-                "server, chapters and bookmarks. One downloaded book at a time, " +
-                "1.0x speed, and a 30 minute sleep timer.",
+            text = "Free keeps full playback at any speed, your local folders, your " +
+                "Audiobookshelf server, chapters and bookmarks. One downloaded book " +
+                "at a time and a 30 minute sleep timer.",
             style = MaterialTheme.typography.bodySmall,
             color = NineLivesTheme.colors.archiveTextMuted,
         )
@@ -390,17 +390,23 @@ private fun ArchiveCard(content: @Composable androidx.compose.foundation.layout.
  * Plain language on purpose. This is the part people are paying for.
  */
 private val UNLOCK_BENEFITS = listOf(
-    "Every playback speed, 0.5x to 3.0x",
-    "Unlimited offline books, and the download queue",
+    // "Every playback speed" led this list until 2026-12-13, when every speed
+    // went free. See FreeTier.SPEEDS.
+    //
+    // The sleep timer leads because every listener uses it, local folders or
+    // server. Offline books come second: led with, the unlock read as a
+    // server-only tier to someone who only plays local files. Same order as
+    // the store listing.
     "Full sleep timer control, including custom durations",
+    "Unlimited offline books, and the download queue",
     "Silence skipping",
     "Equalizer and volume boost",
     "Auto-rewind on resume",
     // These three were rewritten 2026-08-15/16 as free gained ground. An unlock
     // list that sells something the reader already has is worse than a short
     // list: it reads as a con the moment they notice.
-    "The AMOLED and Candlelight themes",          // NOIR and BRIGHT are free
     "Series, author and genre grouping",          // every sort order is free
+    "The AMOLED and Candlelight themes",          // NOIR and BRIGHT are free
     "The Archive Shelf, and Dossier reports beyond 30 days",
 ) + if (BuildConfig.WIDGETS_ENABLED) listOf(WidgetCopy.UNLOCK_BENEFIT) else emptyList()
 

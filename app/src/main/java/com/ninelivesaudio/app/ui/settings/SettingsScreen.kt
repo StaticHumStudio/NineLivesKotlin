@@ -1039,7 +1039,7 @@ private fun UnlockSettingsGroup(
                             "You bought this before it was free. Nothing to do."
                         uiState.isTrialActive -> uiState.trialRemainingText.orEmpty()
                         uiState.isUnlocked -> "Every feature is open."
-                        else -> "One payment. Every speed, unlimited offline books, full timer."
+                        else -> "One payment. Unlimited offline books, full timer."
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = NineLivesTheme.colors.archiveTextMuted,

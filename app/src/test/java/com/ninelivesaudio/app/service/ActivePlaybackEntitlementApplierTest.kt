@@ -11,7 +11,7 @@ import java.util.concurrent.TimeUnit
 class ActivePlaybackEntitlementApplierTest {
 
     @Test
-    fun `trial expiry clamps live rendering without moving playback position`() {
+    fun `trial expiry clamps premium rendering but keeps the live speed and position`() {
         val start = TimeUnit.DAYS.toMillis(20_000)
         val expired = EntitlementResolver.resolve(
             legacyPaid = false,
@@ -22,8 +22,10 @@ class ActivePlaybackEntitlementApplierTest {
         )
         assertFalse(expired.isUnlocked)
         val effective = EffectiveSettings.normalize(
+            // Stored speed is the 1.0 default on purpose: the saved copy can
+            // lag a fresh pick, so an applier that read it instead of the
+            // live speed would drop the listener to 1.0x mid-chapter.
             AppSettings(
-                playbackSpeed = 2.0,
                 eqEnabled = true,
                 volumeBoostGain = 800,
                 skipSilenceEnabled = true,
@@ -31,16 +33,16 @@ class ActivePlaybackEntitlementApplierTest {
             expired,
         )
         val target = RecordingPlaybackTarget(
-            speed = 2.0f,
+            speed = 1.5f,
             equalizerEnabled = true,
             volumeBoostGain = 800,
             silenceSkippingEnabled = true,
             positionMs = 73_452L,
         )
 
-        ActivePlaybackEntitlementApplier.apply(effective, target)
+        ActivePlaybackEntitlementApplier.apply(effective, expired.isUnlocked, target)
 
-        assertEquals(1.0f, target.speed, 0.0f)
+        assertEquals(1.5f, target.speed, 0.0f)
         assertFalse(target.equalizerEnabled)
         assertEquals(0, target.volumeBoostGain)
         assertFalse(target.silenceSkippingEnabled)

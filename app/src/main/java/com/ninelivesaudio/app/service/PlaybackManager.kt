@@ -20,8 +20,8 @@ import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import android.media.MediaMetadataRetriever
 import androidx.media3.exoplayer.ExoPlayer
-import com.ninelivesaudio.app.entitlement.EffectiveSettings
 import com.ninelivesaudio.app.entitlement.EffectiveSettingsRepository
+import com.ninelivesaudio.app.entitlement.FreeTier
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
 import com.ninelivesaudio.app.data.local.dao.AudioBookDao
@@ -1156,6 +1156,9 @@ class PlaybackManager @Inject constructor(
         private const val ARTWORK_MAX_DIMENSION = 512
         private const val ARTWORK_MAX_EMBED_BYTES = 300 * 1024
         private const val ARTWORK_MIN_JPEG_QUALITY = 50
+        // How long a cold-start load waits for settings before giving up on
+        // restoring the saved speed for this load.
+        private const val SPEED_RESTORE_WAIT_MS = 2_000L
     }
 
     private val syncManager: SyncManager get() = syncManagerLazy.get()
@@ -1244,7 +1247,9 @@ class PlaybackManager @Inject constructor(
             // Every media-session controller goes through the wrapper, so the
             // entitlement clamp has to live there too, not only in setSpeed().
             wrapper.speedClamp = { requested ->
-                val allowed = clampSpeed(requested)
+                // Clamped and remembered in one step, same as a pick from the
+                // in-app control. A NaN request plays at 1.0 but is not saved.
+                val allowed = speedMemory.onListenerRequest(requested, ::clampSpeed)
                 // Publish it. A session controller never calls setSpeed(), so
                 // without this _speed drifts from the actual player and any
                 // later comparison against it is comparing to a lie.
@@ -1625,6 +1630,20 @@ class PlaybackManager @Inject constructor(
 
     private val _speed = MutableStateFlow(1.0f)
     val speed: StateFlow<Float> = _speed.asStateFlow()
+
+    // The listener's speed, saved across launches. Fed by setSpeed() and the
+    // MediaSession clamp, restored once per launch in loadAudioBookOwned.
+    // Declared after [scope] on purpose: property initializers run in order.
+    private val speedMemory = PlaybackSpeedMemory(
+        scope = scope,
+        write = { speed ->
+            val stored = speed.toDouble()
+            settingsManager.updateSettings { latest ->
+                if (latest.playbackSpeed == stored) latest else latest.copy(playbackSpeed = stored)
+            }
+        },
+        onWriteFailed = { e -> Log.w(TAG, "Could not save playback speed", e) },
+    )
 
     private val _volume = MutableStateFlow(0.8f)
     val volume: StateFlow<Float> = _volume.asStateFlow()
@@ -2094,6 +2113,9 @@ class PlaybackManager @Inject constructor(
                     throw cancellation
                 } catch (_: Exception) {}
             }
+            // Before the speed is applied to the player below, so a cold start
+            // plays at the listener's saved speed from the first sample.
+            restoreSavedSpeedOnce()
             if (!playbackLoadOwner.isCurrent(loadRequest)) return false
 
             val resolvedPosition = startPosition
@@ -3118,9 +3140,40 @@ class PlaybackManager @Inject constructor(
     }
 
     fun setSpeed(speed: Float) {
-        val allowed = clampSpeed(speed)
+        val allowed = speedMemory.onListenerRequest(speed, ::clampSpeed)
         _speed.value = allowed
         exoPlayer?.playbackParameters = PlaybackParameters(allowed)
+    }
+
+    /**
+     * Puts back the speed saved in an earlier launch, once per launch and
+     * before the first audio plays.
+     *
+     * Waits briefly for settings to finish loading. If they cannot be read,
+     * or the wait runs out, nothing is applied and the next load tries again.
+     * Skipped for good once the listener picks a speed in this launch.
+     *
+     * The saved value goes through the same entitlement clamp as everything
+     * else, and the clamped result is never written back, so a stored choice
+     * is never wiped by a downgrade.
+     */
+    private suspend fun restoreSavedSpeedOnce() {
+        if (!speedMemory.needsRestore) return
+        withTimeoutOrNull(SPEED_RESTORE_WAIT_MS) {
+            settingsManager.isLoaded.first { it }
+        } ?: return
+        if (settingsManager.storageUnavailable.value) return
+        val saved = speedMemory.restoreFrom(settingsManager.currentSettings.playbackSpeed) ?: return
+        val restored = clampSpeed(saved)
+        _speed.value = restored
+        // The player too, not only _speed. The entitlement applier reads the
+        // player's speed first, and it can fire in the suspensions between
+        // here and the load's own speed assignment (artwork, track durations).
+        // Without this it would read the old 1.0 and write it back over the
+        // restore for the rest of the launch. Safe: this only runs inside a
+        // load, after that load stopped and cleared the player, so nothing
+        // audible is playing when the speed changes.
+        exoPlayer?.playbackParameters = PlaybackParameters(restored)
     }
 
     /**
@@ -3131,11 +3184,7 @@ class PlaybackManager @Inject constructor(
      * and the notification never call setSpeed at all.
      */
     private fun clampSpeed(speed: Float): Float =
-        if (effectiveSettings.isUnlockedNow) {
-            speed.coerceIn(0.5f, 3.0f)
-        } else {
-            EffectiveSettings.FREE_SPEED.toFloat()
-        }
+        FreeTier.effectiveSpeed(speed, effectiveSettings.isUnlockedNow)
 
     /**
      * Media3's built-in silence trimming.
@@ -3202,8 +3251,9 @@ class PlaybackManager @Inject constructor(
      * Push effective settings onto the LIVE player after an entitlement change.
      *
      * Without this a revocation only takes effect at the next load, so someone
-     * who lost entitlement mid-book keeps premium speed, EQ, boost and silence
-     * skipping for the rest of that book.
+     * who lost entitlement mid-book keeps premium EQ, boost and silence
+     * skipping for the rest of that book. Speed is free (2026-12-13), so the
+     * live speed is checked against [FreeTier] and keeps playing as it was.
      *
      * Touches only rendering parameters. Speed, EQ, boost and silence trimming
      * all change what comes out of the speaker, never where the playhead is, so
@@ -3216,6 +3266,7 @@ class PlaybackManager @Inject constructor(
 
         ActivePlaybackEntitlementApplier.apply(
             settings = effective,
+            isUnlocked = effectiveSettings.isUnlockedNow,
             target = object : ActivePlaybackRenderTarget {
                 override var speed: Float
                     get() = exoPlayer?.playbackParameters?.speed ?: _speed.value

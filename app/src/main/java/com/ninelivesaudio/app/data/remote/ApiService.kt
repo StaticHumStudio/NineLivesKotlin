@@ -5,6 +5,7 @@ import android.util.Log
 import com.ninelivesaudio.app.data.remote.dto.*
 import com.ninelivesaudio.app.domain.model.*
 import com.ninelivesaudio.app.service.SettingsManager
+import com.ninelivesaudio.app.service.keepingLatestPlaybackSpeed
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -272,7 +273,7 @@ class ApiService @Inject constructor(
                 var previousTokenServerUrl = previousSettings.serverUrl
                 var attemptedToken: String? = null
                 suspend fun restorePreviousSettings() {
-                    settingsManager.saveSettings(previousSettings)
+                    settingsManager.updateSettings { keepingLatestPlaybackSpeed(previousSettings, it) }
                     attemptedToken?.let { settingsManager.replaceAuthTokenIfCurrent(it, previousToken, previousTokenServerUrl) }
                 }
                 try {
@@ -391,7 +392,7 @@ class ApiService @Inject constructor(
                                             "Auth session changed during token rollback"
                                         }
                                     },
-                                    restorePreviousSettings = { settingsManager.saveSettings(previousSettings) },
+                                    restorePreviousSettings = { settingsManager.updateSettings { keepingLatestPlaybackSpeed(previousSettings, it) } },
                                     restoreRuntimeAuth = { authInterceptor.setToken(it, previousTokenServerUrl) },
                                     recordMutation = { recordAuthMutation() },
                                 )
@@ -419,7 +420,7 @@ class ApiService @Inject constructor(
                                     "Auth session changed during token rollback"
                                 }
                             },
-                            restorePreviousSettings = { settingsManager.saveSettings(previousSettings) },
+                            restorePreviousSettings = { settingsManager.updateSettings { keepingLatestPlaybackSpeed(previousSettings, it) } },
                             restoreRuntimeAuth = { authInterceptor.setToken(it, previousTokenServerUrl) },
                             recordMutation = { recordAuthMutation() },
                         )

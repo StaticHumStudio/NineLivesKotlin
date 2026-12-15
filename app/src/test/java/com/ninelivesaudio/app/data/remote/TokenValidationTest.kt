@@ -1,5 +1,7 @@
 package com.ninelivesaudio.app.data.remote
 
+import com.ninelivesaudio.app.domain.model.AppSettings
+import com.ninelivesaudio.app.service.keepingLatestPlaybackSpeed
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -230,6 +232,31 @@ class TokenValidationTest {
         }
         assertTrue(auth.matches("retained", "https://a.example"))
         assertFalse(auth.matches("retained", "https://b.example"))
+    }
+
+    /**
+     * A failed login rolls settings back to the copy taken before the attempt.
+     * A speed the listener picked while the attempt was in flight is saved in
+     * the background, so the rollback must carry it forward and roll back
+     * everything else exactly.
+     */
+    @Test
+    fun `login rollback keeps a speed picked during the attempt and restores everything else`() {
+        val beforeAttempt = AppSettings(
+            serverUrl = "https://original.example",
+            username = "original-user",
+            playbackSpeed = 1.0,
+        )
+        val duringAttempt = beforeAttempt.copy(
+            serverUrl = "https://new.example",
+            username = "new-user",
+            useApiToken = true,
+            playbackSpeed = 1.75,
+        )
+
+        val restored = keepingLatestPlaybackSpeed(beforeAttempt, duringAttempt)
+
+        assertEquals(beforeAttempt.copy(playbackSpeed = 1.75), restored)
     }
 
 }

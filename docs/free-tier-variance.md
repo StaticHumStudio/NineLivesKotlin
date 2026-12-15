@@ -55,7 +55,7 @@ Legend: **Y** gated / specified · **n** not mentioned · **--** not applicable
 | # | Feature | Plan summary ("exactly three") | Plan detail (locked + checklist) | Shipped code | Store copy | Verdict |
 |---|---|---|---|---|---|---|
 | 1 | Downloads capped at one offline book | **Y** | **Y** | **Y** `DownloadSlotStore.slotApplies` | states it | **aligned** |
-| 2 | Playback speed pinned 1.0x | **Y** | **Y** | **Y** `FreeTier.allowsSpeed` | states it | **aligned** |
+| 2 | Playback speed pinned 1.0x | **Y** | **Y** | **every speed FREE** as of 2026-12-13, `FreeTier.SPEEDS` = the full 0.5x to 3.0x range, mechanism retained | says every speed is free | **code ahead of plan, deliberate** |
 | 3 | Sleep timer, 30-minute preset only | **Y** | **Y** | **Y** `FreeTier.SLEEP_TIMER_MINUTES` | states it | **aligned** |
 | 4 | Sleep timer motion grace, shake-to-reset, rewind-on-expire | n | **Y** | **Y** normalized off | covered by "full sleep timer control" in the unlock list | summary gap · **listing aligned 2026-08-24** |
 | 5 | Auto-rewind on resume | n | **Y** | **Y** `autoRewindEnabled=false` | named in the unlock list | summary gap · **listing aligned 2026-08-24** |

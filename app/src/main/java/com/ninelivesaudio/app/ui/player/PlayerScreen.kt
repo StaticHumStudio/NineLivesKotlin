@@ -926,9 +926,11 @@ private fun SpeedButton(
         ) {
             options.forEach { speed ->
                 if (!FreeTier.allowsSpeed(speed, isUnlocked)) {
-                    // The engine already refuses premium speeds, so leaving this
-                    // ungated meant tapping 2.0x visibly did nothing at all.
-                    // Silent refusal reads as a broken app, not as a paywall.
+                    // Every speed is free as of 2026-12-13, so nothing lands
+                    // here today. Kept so the picker and the engine clamp read
+                    // the same FreeTier rule: if a speed is ever gated again,
+                    // a tap that silently did nothing would read as a broken
+                    // app, not as a paywall.
                     GatedMenuItem(
                         label = "${speed}x",
                         onLockedTap = {

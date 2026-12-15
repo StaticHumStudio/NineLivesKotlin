@@ -5,6 +5,7 @@ import com.ninelivesaudio.app.domain.model.ThemeMode
 import com.ninelivesaudio.app.ui.dossier.DossierPeriod
 import com.ninelivesaudio.app.ui.library.SortMode
 import com.ninelivesaudio.app.ui.library.ViewMode
+import com.ninelivesaudio.app.ui.player.PlayerViewModel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -182,19 +183,66 @@ class FreeTierTest {
         assertEquals(30, FreeTier.SLEEP_TIMER_MINUTES)
     }
 
+    /**
+     * Every speed went free on 2026-12-13. A trial that ends mid-book must not
+     * drop anyone from 1.5x to 1.0x, so every picker option and both ends of
+     * the engine range are selectable and played as asked on a free install.
+     */
     @Test
-    fun `free gets normal speed only`() {
-        val speeds = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f)
+    fun `free gets every playback speed`() {
+        val speeds = PlayerViewModel.SPEED_OPTIONS + listOf(FreeTier.MIN_SPEED, FreeTier.MAX_SPEED)
 
-        val allowed = speeds.filter { FreeTier.allowsSpeed(it, isUnlocked = false) }
-
-        assertEquals(listOf(1.0f), allowed)
-        speeds.forEach { assertTrue(FreeTier.allowsSpeed(it, isUnlocked = true)) }
+        speeds.forEach {
+            assertTrue("${it}x should be free", FreeTier.allowsSpeed(it, isUnlocked = false))
+            assertTrue(FreeTier.allowsSpeed(it, isUnlocked = true))
+            assertEquals(it, FreeTier.effectiveSpeed(it, isUnlocked = false), 0.0f)
+            assertEquals(it, FreeTier.effectiveSpeed(it, isUnlocked = true), 0.0f)
+        }
     }
 
-    /** The UI gate and the engine clamp must name the same speed. */
+    /** Out-of-range requests from a controller clamp to the engine range, for everyone. */
     @Test
-    fun `the free speed agrees with the normalization layer`() {
+    fun `speeds outside the engine range clamp to its ends`() {
+        listOf(false, true).forEach { unlocked ->
+            assertEquals(FreeTier.MAX_SPEED, FreeTier.effectiveSpeed(8.0f, unlocked), 0.0f)
+            assertEquals(FreeTier.MIN_SPEED, FreeTier.effectiveSpeed(0.1f, unlocked), 0.0f)
+        }
+    }
+
+    /**
+     * The picker reaches the top of the engine range, as the store listing
+     * promises, in quarter steps with no gaps.
+     */
+    @Test
+    fun `the picker offers 0_5x to 3_0x in quarter steps`() {
+        val options = PlayerViewModel.SPEED_OPTIONS
+        assertEquals(11, options.size)
+        assertEquals(FreeTier.MIN_SPEED, options.first(), 0.0f)
+        assertEquals(FreeTier.MAX_SPEED, options.last(), 0.0f)
+        options.zipWithNext().forEach { (a, b) -> assertEquals(0.25f, b - a, 0.0f) }
+    }
+
+    /**
+     * A NaN or infinite speed from a controller would make Media3's
+     * PlaybackParameters throw. It plays at normal speed instead, for everyone.
+     */
+    @Test
+    fun `a non-finite speed plays at normal speed`() {
+        listOf(Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY).forEach { bad ->
+            listOf(false, true).forEach { unlocked ->
+                assertEquals(
+                    "$bad unlocked=$unlocked",
+                    EffectiveSettings.FREE_SPEED.toFloat(),
+                    FreeTier.effectiveSpeed(bad, unlocked),
+                    0.0f,
+                )
+            }
+        }
+    }
+
+    /** The fallback the normalization layer uses must itself be a free speed. */
+    @Test
+    fun `the fallback speed agrees with the normalization layer`() {
         assertTrue(
             FreeTier.allowsSpeed(EffectiveSettings.FREE_SPEED.toFloat(), isUnlocked = false)
         )

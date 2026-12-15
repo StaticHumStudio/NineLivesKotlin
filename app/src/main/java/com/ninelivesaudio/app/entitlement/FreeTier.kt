@@ -120,9 +120,51 @@ object FreeTier {
     fun allowsSleepTimer(minutes: Int?, isUnlocked: Boolean): Boolean =
         isUnlocked || minutes == null || minutes == SLEEP_TIMER_MINUTES
 
-    /** Whether a playback speed is selectable. Free is normal speed only. */
+    /** The slowest speed the engine plays at, for anyone. */
+    const val MIN_SPEED = 0.5f
+
+    /** The fastest speed the engine plays at, for anyone. */
+    const val MAX_SPEED = 3.0f
+
+    /**
+     * Speeds a free install can choose: all of them, as of 2026-12-13.
+     *
+     * Previously free was pinned to 1.0x and every other speed was the first
+     * item on the unlock list. Ungated on Jeff's call for two reasons. A free
+     * user whose trial ended mid-book got dropped from 1.5x to 1.0x in the
+     * middle of a chapter, which is a one-star review waiting to happen. And
+     * the other Audiobookshelf clients all give speed away, so pinning it was
+     * a visible way to be stingier than the apps we get compared to.
+     *
+     * The gate mechanism is retained, same as [SORT_MODES]: [allowsSpeed],
+     * [effectiveSpeed], the engine clamp in PlaybackManager and the clamp on
+     * the MediaSession player all still route through here. Narrowing this
+     * range is the whole lever if it is ever pulled again.
+     */
+    val SPEEDS: ClosedFloatingPointRange<Float> = MIN_SPEED..MAX_SPEED
+
+    /** Whether a playback speed is selectable. */
     fun allowsSpeed(speed: Float, isUnlocked: Boolean): Boolean =
-        isUnlocked || speed == EffectiveSettings.FREE_SPEED.toFloat()
+        isUnlocked || speed in SPEEDS
+
+    /**
+     * The speed actually played, clamped to what the engine supports and then
+     * by entitlement.
+     *
+     * The one definition shared by the in-app picker path, every MediaSession
+     * controller, and the downgrade applier, so none of them can disagree
+     * about what a free install hears. Falls back to normal speed if a speed
+     * is ever gated again.
+     *
+     * A non-finite request (NaN or infinity, which a misbehaving controller
+     * can send) plays at normal speed, locked or unlocked. NaN slips through
+     * coerceIn untouched, and Media3's PlaybackParameters throws on it.
+     */
+    fun effectiveSpeed(requested: Float, isUnlocked: Boolean): Float {
+        if (!requested.isFinite()) return EffectiveSettings.FREE_SPEED.toFloat()
+        val supported = requested.coerceIn(MIN_SPEED, MAX_SPEED)
+        return if (allowsSpeed(supported, isUnlocked)) supported else EffectiveSettings.FREE_SPEED.toFloat()
+    }
 
     /**
      * Dossier windows a free install can look through.

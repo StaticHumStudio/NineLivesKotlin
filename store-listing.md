@@ -84,6 +84,8 @@ Every playback speed is now free, and the picker goes up to 3.0x. No unlock need
 
 The paid unlock still opens the full sleep timer, unlimited offline Audiobookshelf books, silence skipping, the equalizer, auto-rewind, grouping, two more themes, and the Archive Shelf. Nothing was taken from anyone who already bought it.
 
+Chapter lists no longer repeat the chapter number.
+
 v2.2.0
 
 Progress now syncs the way Audiobookshelf's own apps do. An older spot never overwrites a newer one from another device, and offline listening reaches your server. New: Find a cover for local books from audiobookcovers.com, Open Library or your photos. Android Auto reaches every book. A failed Play says why. Also: finished books reopen at the end, Previous Chapter restarts your chapter, switching books is faster, and a quick Back no longer crashes.

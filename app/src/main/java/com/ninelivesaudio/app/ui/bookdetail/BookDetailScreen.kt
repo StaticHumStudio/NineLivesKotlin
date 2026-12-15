@@ -30,6 +30,7 @@ import com.ninelivesaudio.app.domain.util.toClockString
 import com.ninelivesaudio.app.domain.util.toHumanReadableString
 import com.ninelivesaudio.app.ui.bookdetail.BookDetailViewModel.DownloadButtonState
 import com.ninelivesaudio.app.ui.components.ContainmentFrame
+import com.ninelivesaudio.app.ui.components.chapterTitleAfterOwnNumber
 import com.ninelivesaudio.app.ui.coversearch.CoverCopy
 import com.ninelivesaudio.app.ui.components.FluorescentSquareProgress
 import com.ninelivesaudio.app.ui.theme.unhinged.*
@@ -907,7 +908,7 @@ private fun ChapterRow(
         )
         Column(modifier = Modifier.weight(1f)) {
             Text(
-                text = chapter.title,
+                text = chapterTitleAfterOwnNumber(index, chapter.title),
                 style = MaterialTheme.typography.bodySmall,
                 color = NineLivesTheme.colors.archiveTextPrimary,
                 maxLines = 1,

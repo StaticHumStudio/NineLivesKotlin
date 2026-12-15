@@ -33,12 +33,6 @@ object ChangelogData {
                         "A trial ending no longer changes the speed you are listening at.",
                     ),
                 ),
-                ChangelogSection(
-                    header = "Fixed",
-                    entries = listOf(
-                        "A bad speed command from a car or headset no longer risks a crash.",
-                    ),
-                ),
             ),
         ),
         ChangelogRelease(

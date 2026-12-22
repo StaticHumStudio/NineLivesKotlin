@@ -1195,10 +1195,10 @@ private fun DossierSummaryCard(
                 horizontalArrangement = Arrangement.Center,
             ) {
                 Image(
-                    painter = painterResource(R.mipmap.ic_launcher_foreground),
+                    painter = painterResource(R.drawable.nine_lives_logo),
                     contentDescription = null,
                     modifier = Modifier.size(20.dp),
-                    contentScale = ContentScale.Crop,
+                    contentScale = ContentScale.Fit,
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(

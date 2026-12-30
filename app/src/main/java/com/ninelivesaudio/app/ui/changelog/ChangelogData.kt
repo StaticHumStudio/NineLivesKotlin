@@ -16,8 +16,30 @@ object ChangelogData {
 
     val releases = listOf(
         ChangelogRelease(
-            version = "2.2.1",
+            version = "2.2.2",
             dateLabel = "Current",
+            sections = listOf(
+                ChangelogSection(
+                    header = "New",
+                    entries = listOf(
+                        "Works with Audiobookshelf 3.0. Older servers work as before.",
+                        "A new app icon, with a themed version for home screens that use one.",
+                    ),
+                ),
+                ChangelogSection(
+                    header = "Fixed",
+                    entries = listOf(
+                        "Picking a book in Android Auto that can't load no longer marks the one you're playing as finished.",
+                        "Very long downloads no longer crash on Android 15 and up.",
+                        "Downloads Android stopped in the background start again when you open the app.",
+                        "Losing access to a book on your server no longer deletes listening that hasn't synced yet.",
+                    ),
+                ),
+            ),
+        ),
+        ChangelogRelease(
+            version = "2.2.1",
+            dateLabel = "December 15, 2026",
             sections = listOf(
                 ChangelogSection(
                     header = "New",

@@ -78,6 +78,14 @@ Android 11+ (API 30).
 
 ## What's New (Release Notes)
 
+v2.2.2
+
+Works with Audiobookshelf 3.0, and older servers work as before. If you use a password and your server moves to 3.0, you may need to sign in once more.
+
+Fixed: a book Android Auto can't load no longer marks the one you're playing as finished. Very long downloads no longer crash on Android 15 and up. Losing access to a book no longer deletes listening that hasn't synced yet.
+
+Also: a new app icon.
+
 v2.2.1
 
 Every playback speed is now free, and the picker goes up to 3.0x. No unlock needed. Your speed is remembered when you close the app, and a trial ending no longer changes the speed you are listening at.

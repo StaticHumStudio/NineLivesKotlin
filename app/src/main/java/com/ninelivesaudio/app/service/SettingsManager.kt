@@ -595,7 +595,8 @@ class SettingsManager internal constructor(
         expected: String,
         replacement: String?,
         replacementServerUrl: String,
-        replacementTokens: SessionTokens? = null,
+        // Asked under the lock, so a renewal stored just before is not undone.
+        replacementTokens: () -> SessionTokens? = { null },
     ): Boolean =
         withContext(Dispatchers.IO) {
             authTokenMutex.withLock {
@@ -611,7 +612,7 @@ class SettingsManager internal constructor(
                         } else {
                             editor.putString(KEY_AUTH_TOKEN, sanitized).putString(KEY_AUTH_TOKEN_SERVER_URL, replacementServerUrl)
                         }
-                        editor.putTokens(sanitized.orEmpty(), replacementTokens.takeIf { sanitized != null })
+                        editor.putTokens(sanitized.orEmpty(), if (sanitized != null) replacementTokens() else null)
                         editor.remove(KEY_AUTH_USER_ID)
                         editor.commit()
                     },

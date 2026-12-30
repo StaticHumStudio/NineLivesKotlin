@@ -32,7 +32,7 @@ internal enum class Generation {
 
 /** A loopback server that answers the sign-in routes the way each [generation] does. */
 internal class FakeAudiobookshelf(@Volatile var generation: Generation) : Closeable {
-    class Seen(val path: String, val bearer: String?, val refreshToken: String?)
+    class Seen(val path: String, val bearer: String?, val refreshToken: String?, val body: String)
 
     private val threads = Executors.newCachedThreadPool()
     private val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
@@ -52,6 +52,8 @@ internal class FakeAudiobookshelf(@Volatile var generation: Generation) : Closea
     /** Runs with the renewed answer ready but not sent yet. */
     @Volatile var beforeRefreshAnswer: () -> Unit = {}
 
+    /** Where /audio/away sends the caller. */
+    @Volatile var redirectTo = ""
     /** Runs before /api/authorize is answered. */
     @Volatile var beforeAuthorizeAnswer: () -> Unit = {}
 
@@ -92,7 +94,7 @@ internal class FakeAudiobookshelf(@Volatile var generation: Generation) : Closea
         val bearer = exchange.requestHeaders.getFirst("Authorization")?.removePrefix("Bearer ")
         val refresh = exchange.requestHeaders.getFirst("x-refresh-token")
         val body = exchange.requestBody.readBytes().decodeToString()
-        seen += Seen(path, bearer, refresh)
+        seen += Seen(path, bearer, refresh, body)
         if (path == "/api/authorize") beforeAuthorizeAnswer()
         val (status, answer) = when {
             path == "/login" && "wrong" in body -> 401 to "Unauthorized"
@@ -118,6 +120,7 @@ internal class FakeAudiobookshelf(@Volatile var generation: Generation) : Closea
                 }
             }
             path == "/api/me" -> 200 to """{"id":"user-1","mediaProgress":[],"bookmarks":[]}"""
+            path == "/audio/away" -> { exchange.responseHeaders.add("Location", redirectTo); 302 to "" }
             path == "/audio/moved" -> { exchange.responseHeaders.add("Location", "/audio/track"); 302 to "" }
             else -> 200 to "ok"
         }
@@ -145,7 +148,7 @@ internal class SignedInApp(val prefs: MemoryPrefs = MemoryPrefs(), files: File =
 
     val settings = SettingsManager(FilesOnlyContext(files)) { prefs }
     val auth = AuthInterceptor()
-    val refresher = SessionRefresher(auth, settings, { wallMs }, { elapsedMs })
+    val refresher = SessionRefresher(auth, settings, { wallMs }, { elapsedMs }, confirmRefusalAfterMs = 100, firstSaveRetryMs = 50)
     val client: OkHttpClient = NetworkModule.provideOkHttpClient(
         authInterceptor = auth,
         dynamicBaseUrlInterceptor = DynamicBaseUrlInterceptor(settings),

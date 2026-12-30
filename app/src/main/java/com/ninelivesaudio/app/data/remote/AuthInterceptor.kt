@@ -33,10 +33,14 @@ class AuthInterceptor @Inject constructor() : Interceptor {
         override fun toString(): String = "Scope($origin, $tokens)"
     }
 
-    private class InjectedAuth(val scope: Scope)
+    private class InjectedAuth(val scope: Scope, val bearer: String)
 
-    /** On a request that may only go out under the sign-in it started with. */
-    internal class OnlyForSession(val token: String)
+    /**
+     * On a request that may only go out under the sign-in it started with.
+     * [withLegacyToken] sends it with [SessionTokens.legacyToken], for when
+     * the access token has run out and cannot be renewed right now.
+     */
+    internal class OnlyForSession(val token: String, val withLegacyToken: Boolean = false)
 
     // Guards every change to the two fields below, so a renewal can never
     // write over a sign-out or another sign-in.
@@ -50,6 +54,15 @@ class AuthInterceptor @Inject constructor() : Interceptor {
         scope = token?.takeIf { it.isNotEmpty() }?.let { value ->
             ServerOrigin.parse(serverUrl)?.let { Scope(value, serverUrl, it, tokens) }
         }
+    }
+
+    /**
+     * Makes renewed tokens known to [newestTokens] without using them yet.
+     * Called before they are stored, so a rollback that writes to the store
+     * at the same moment cannot put the spent ones back.
+     */
+    internal fun noteRenewedTokens(token: String, tokens: SessionTokens) = synchronized(lock) {
+        lastRenewal = token to tokens
     }
 
     /** Puts renewed tokens in use, if [token] is still the signed-in session. */
@@ -106,20 +119,23 @@ class AuthInterceptor @Inject constructor() : Interceptor {
             val builder = request.newBuilder().tag(InjectedAuth::class.java, null)
             // Remove only our own stale header. An explicit caller replacement
             // keeps its original contract and is never overwritten.
-            if (request.header("Authorization") == "Bearer ${injected.scope.bearer}" &&
+            if (request.header("Authorization") == "Bearer ${injected.bearer}" &&
                 (injected.scope != current || injected.scope.origin != origin)) {
                 builder.removeHeader("Authorization")
             }
             request = builder.build()
         }
-        if (request.header("Authorization").isNullOrBlank() && current?.origin == origin) {
-            request = request.newBuilder()
-                .header("Authorization", "Bearer ${current.bearer}")
-                .tag(InjectedAuth::class.java, InjectedAuth(current))
-                .build()
-        } else if (injected != null && injected.scope == current && current.origin == origin &&
-            request.header("Authorization") == "Bearer ${current.bearer}") {
-            request = request.newBuilder().tag(InjectedAuth::class.java, injected).build()
+        if (current?.origin == origin) {
+            val bearer = current.tokens?.legacyToken?.takeIf { onlyFor?.withLegacyToken == true } ?: current.bearer
+            if (request.header("Authorization").isNullOrBlank()) {
+                request = request.newBuilder()
+                    .header("Authorization", "Bearer $bearer")
+                    .tag(InjectedAuth::class.java, InjectedAuth(current, bearer))
+                    .build()
+            } else if (injected != null && injected.scope == current &&
+                request.header("Authorization") == "Bearer ${injected.bearer}") {
+                request = request.newBuilder().tag(InjectedAuth::class.java, injected).build()
+            }
         }
         return chain.proceed(request)
     }

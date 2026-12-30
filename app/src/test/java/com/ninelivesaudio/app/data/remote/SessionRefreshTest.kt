@@ -6,12 +6,16 @@ import com.ninelivesaudio.app.data.remote.Generation.BOTH
 import com.ninelivesaudio.app.data.remote.Generation.LEGACY
 import com.ninelivesaudio.app.data.remote.Generation.RENEWABLE_ONLY
 import java.io.IOException
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.runBlocking
 import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.Request
+import okhttp3.Response
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -250,20 +254,113 @@ class SessionRefreshTest {
     }
 
     @Test
-    fun `the server refusing the refresh ends the session and is asked once`() = withServer(RENEWABLE_ONLY) { server ->
+    fun `the server refusing the refresh twice ends the session promptly`() = withServer(RENEWABLE_ONLY) { server ->
         val app = signedIn(server)
         server.expireAccessTokens()
         server.forgetSessions()
 
+        val started = System.nanoTime()
         assertEquals(401, app.get("${server.url}/audio/track"))
+        assertTrue(TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - started) < 5)
         assertEquals(401, app.get("${server.url}/audio/track"))
         val validation = app.api.validateStoredTokenSession(forceRefresh = true)!!
         assertEquals(TokenValidationResult.INVALID, validation.result)
-        assertEquals(1, server.requests("/auth/refresh").size)
+        assertEquals(2, server.requests("/auth/refresh").size)
 
         val next = restarted(app)
         assertEquals(401, next.get("${server.url}/audio/track"))
-        assertEquals(1, server.requests("/auth/refresh").size)
+        assertEquals(2, server.requests("/auth/refresh").size)
+    }
+
+    /** 3.0 answers any error inside its refresh route with the same 401 as a real refusal. */
+    @Test
+    fun `one false refusal does not end the session`() = withServer(RENEWABLE_ONLY) { server ->
+        for (second in listOf(null, 500 to "")) {
+            val app = signedIn(server)
+            server.expireAccessTokens()
+            val asked = AtomicInteger()
+            server.onRefresh = { if (asked.incrementAndGet() == 1) 401 to FakeAudiobookshelf.REFUSED else second }
+            val first = runCatching { app.get("${server.url}/audio/track") }
+            if (second == null) assertEquals(200, first.getOrThrow()) else assertTrue(first.exceptionOrNull() is IOException)
+            assertEquals(2, asked.get())
+
+            server.onRefresh = null
+            app.elapsedMs += 60_000
+            assertEquals(200, app.get("${server.url}/audio/track"))
+        }
+    }
+
+    // ─── The refresh route is out of reach, the old token works ──────────
+
+    private val noVerdicts = listOf(
+        302 to "", 403 to "", 404 to "Not Found", 500 to "", 401 to "<html>Proxy sign in</html>",
+        200 to "<html>Sign in to the proxy</html>",
+    )
+
+    @Test
+    fun `with the refresh route blocked on 2_x the old token carries every request`() {
+        for ((status, body) in noVerdicts) withServer(BOTH) { server ->
+            val app = signedIn(server)
+            val refreshToken = app.refreshToken()
+            server.expireAccessTokens()
+            server.onRefresh = { status to body }
+
+            repeat(4) { assertEquals("$status $body", 200, app.get("${server.url}/audio/track")) }
+            assertEquals(TokenValidationResult.VALID, app.api.validateTokenDetailed(forceRefresh = true))
+            assertEquals(1, server.requests("/auth/refresh").size)
+            // Once refused, the spent bearer is not tried again each time.
+            assertEquals(1, server.requests("/audio/track").count { it.bearer != LEGACY_TOKEN })
+            app.elapsedMs += 60_000
+            app.get("${server.url}/audio/track")
+            assertEquals(1, server.requests("/auth/refresh").size)
+
+            // The refresh token was kept, and is used once the route opens.
+            assertEquals(refreshToken, app.refreshToken())
+            server.onRefresh = null
+            app.elapsedMs += 11 * 60_000
+            assertEquals(200, app.get("${server.url}/audio/track"))
+            assertNotEquals(LEGACY_TOKEN, server.requests("/audio/track").last().bearer)
+        }
+    }
+
+    @Test
+    fun `an expired token with the refresh route blocked goes straight to the old token`() = withServer(BOTH) { server ->
+        val app = signedIn(server)
+        val tokens = app.settings.getSessionTokens(app.settings.getAuthToken()!!)!!
+        server.expireAccessTokens()
+        server.onRefresh = { 403 to "" }
+        app.wallMs = tokens.expiresAtMs + 1
+        assertEquals(200, app.get("${server.url}/audio/track"))
+        assertEquals(listOf(LEGACY_TOKEN), server.requests("/audio/track").map { it.bearer })
+    }
+
+    @Test
+    fun `an old token the server refuses too is no verdict, and the refresh is tried again soon`() = withServer(BOTH) { server ->
+        val app = signedIn(server)
+        server.expireAccessTokens()
+        server.onRefresh = { 502 to "" }
+        assertEquals(200, app.get("${server.url}/audio/track"))
+
+        server.generation = RENEWABLE_ONLY
+        assertThrows(IOException::class.java) { app.get("${server.url}/audio/track") }
+        assertEquals(TokenValidationResult.UNREACHABLE, app.api.validateTokenDetailed(forceRefresh = true))
+        server.onRefresh = null
+        app.elapsedMs += 10_000
+        assertEquals(200, app.get("${server.url}/audio/track"))
+    }
+
+    @Test
+    fun `the old token only goes to its own server`() = withServer(BOTH) { server ->
+        FakeAudiobookshelf(BOTH).use { other ->
+            val app = signedIn(server)
+            server.expireAccessTokens()
+            server.onRefresh = { 404 to "" }
+            assertEquals(200, app.get("${server.url}/audio/track"))
+            server.redirectTo = "${other.url}/audio/track"
+            assertEquals(401, app.get("${server.url}/audio/away"))
+            assertEquals(LEGACY_TOKEN, server.requests("/audio/away").last().bearer)
+            assertTrue(other.seen.all { it.bearer == null && it.refreshToken == null })
+        }
     }
 
     /** 2.26 refresh tokens last 7 days. The app used to stay signed in for good there. */
@@ -303,20 +400,56 @@ class SessionRefreshTest {
         assertEquals(200, app.get("${server.url}/audio/track"))
     }
 
+    /** The old refresh token is spent by then, so holding the new pair back would only cut the user off. */
     @Test
-    fun `a renewed token that did not reach the disk is not used, and is saved first`() = withServer(RENEWABLE_ONLY) { server ->
+    fun `a renewed token works while the disk is full, and is saved when it can be`() = withServer(RENEWABLE_ONLY) { server ->
         val app = signedIn(server)
-        server.expireAccessTokens()
         app.prefs.failCommits = true
-        assertThrows(IOException::class.java) { app.get("${server.url}/audio/track") }
-        assertEquals(1, server.requests("/audio/track").size)
+        repeat(2) {
+            app.elapsedMs += 3_600_000
+            server.expireAccessTokens()
+            assertEquals(200, app.get("${server.url}/audio/track"))
+        }
+        assertEquals(2, server.requests("/auth/refresh").size)
+        assertFalse(server.isLive(app.prefs.stored["auth_refresh_token"] as String))
 
         app.prefs.failCommits = false
-        app.elapsedMs += 60_000
-        assertEquals(200, app.get("${server.url}/audio/track"))
-        // The pair already issued was saved. The spent token was not sent again.
-        assertEquals(1, server.requests("/auth/refresh").size)
+        // On its own, with no further request to prompt it.
+        repeat(400) { if (!server.isLive(app.prefs.stored["auth_refresh_token"] as String)) Thread.sleep(25) }
+        assertTrue(server.isLive(app.prefs.stored["auth_refresh_token"] as String))
         assertEquals(200, restarted(app).get("${server.url}/audio/track"))
+        assertEquals(2, server.requests("/auth/refresh").size)
+    }
+
+    @Test
+    fun `a request body is sent whole again after a renewal`() = withServer(RENEWABLE_ONLY) { server ->
+        val app = signedIn(server)
+        server.expireAccessTokens()
+        assertTrue(app.api.syncSessionProgress("s1", currentTime = 90.5, duration = 3_600.0, timeListened = 12.0))
+        val sent = server.requests("/api/session/s1/sync")
+        assertEquals(2, sent.size)
+        assertTrue("90.5" in sent[0].body)
+        assertEquals(sent[0].body, sent[1].body)
+        assertEquals(2, sent.map { it.bearer }.distinct().size)
+    }
+
+    /** OkHttp runs 5 at once per host. All of them waiting must not starve the refresh. */
+    @Test
+    fun `many queued calls to one host get through a refresh`() = withServer(RENEWABLE_ONLY) { server ->
+        val app = signedIn(server)
+        server.expireAccessTokens()
+        server.beforeRefreshAnswer = { Thread.sleep(300) }
+        val done = CountDownLatch(40)
+        val codes = CopyOnWriteArrayList<Int>()
+        repeat(40) {
+            app.client.newCall(Request.Builder().url("${server.url}/audio/track").build()).enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) { codes += -1; done.countDown() }
+                override fun onResponse(call: Call, response: Response) { response.use { codes += it.code }; done.countDown() }
+            })
+        }
+        assertTrue(done.await(20, TimeUnit.SECONDS))
+        assertEquals(List(40) { 200 }, codes.toList())
+        assertEquals(1, server.requests("/auth/refresh").size)
     }
 
     // ─── A sign-out or another sign-in wins ──────────────────────────────
@@ -397,6 +530,61 @@ class SessionRefreshTest {
             assertEquals(200, restarted(app).get("${server.url}/audio/track"))
             assertEquals(1, server.requests("/auth/refresh").size)
         }
+    }
+
+    @Test
+    fun `a rollback waiting on the store writes the tokens renewed meanwhile`() = withServer(RENEWABLE_ONLY) { server ->
+        FakeAudiobookshelf(RENEWABLE_ONLY).use { other ->
+            val app = signedIn(server)
+            server.expireAccessTokens()
+            val refreshing = CountDownLatch(1)
+            val answerRefresh = CountDownLatch(1)
+            val badKeyStored = CountDownLatch(1)
+            val refuseBadKey = CountDownLatch(1)
+            server.beforeRefreshAnswer = { refreshing.countDown(); answerRefresh.await(10, TimeUnit.SECONDS) }
+            other.beforeAuthorizeAnswer = { badKeyStored.countDown(); refuseBadKey.await(10, TimeUnit.SECONDS) }
+            val pool = Executors.newFixedThreadPool(2)
+            try {
+                val waiting = pool.submit<Int> { app.get("${server.url}/audio/track") }
+                assertTrue(refreshing.await(10, TimeUnit.SECONDS))
+                val badLogin = pool.submit<Boolean> { runBlocking { app.api.loginWithToken(other.url, "revoked-key") } }
+                assertTrue(badKeyStored.await(10, TimeUnit.SECONDS))
+                // With the store busy, the renewed pair queues for it first and the rollback second.
+                app.settings.withAuthTokenLocked {
+                    answerRefresh.countDown()
+                    Thread.sleep(400)
+                    refuseBadKey.countDown()
+                    Thread.sleep(400)
+                }
+                waiting.get(10, TimeUnit.SECONDS)
+                assertFalse(badLogin.get(10, TimeUnit.SECONDS))
+            } finally {
+                listOf(answerRefresh, refuseBadKey).forEach { it.countDown() }
+                pool.shutdownNow()
+            }
+            assertTrue(server.isLive(app.prefs.stored["auth_refresh_token"] as String))
+            assertEquals(200, restarted(app).get("${server.url}/audio/track"))
+        }
+    }
+
+    /** A rollback that takes the store right after this write must find the renewed pair, or it stores the spent one. */
+    @Test
+    fun `a renewed pair is known before it is stored and used only after`() = withServer(RENEWABLE_ONLY) { server ->
+        val app = signedIn(server)
+        val scope = app.auth.currentScope!!
+        server.expireAccessTokens()
+        val whileStoring = mutableListOf<Boolean>()
+        val store = object : SessionTokenStore {
+            override suspend fun saveRenewedTokens(sessionId: String, tokens: SessionTokens): Boolean {
+                whileStoring += app.auth.newestTokens(sessionId, null) == tokens
+                whileStoring += app.auth.currentScope?.bearer == scope.bearer
+                return true
+            }
+        }
+        val refresher = SessionRefresher(app.auth, store, { app.wallMs }, { app.elapsedMs }).apply { attach(app.client) }
+        assertEquals(RenewalOutcome.RENEWED, refresher.renew(scope) { false })
+        assertEquals(listOf(true, true), whileStoring)
+        assertNotEquals(scope.bearer, app.auth.currentScope?.bearer)
     }
 
     @Test

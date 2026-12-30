@@ -7,8 +7,7 @@ import com.ninelivesaudio.app.service.SettingsManager
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.util.concurrent.FutureTask
-import java.util.concurrent.LinkedBlockingQueue
-import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import javax.inject.Inject
@@ -47,8 +46,9 @@ internal enum class RenewalOutcome {
  * A refresh token works once, so there is one request at a time, on this
  * class's own thread: everyone whose request was refused waits for the same
  * answer, and a cancelled cover or a closed screen cannot cancel it halfway.
- * The new pair is written to disk before anything uses it. Only the server's
- * own 401 ends a session, everything else leaves it for the next try.
+ * The new pair is written to disk before anything uses it, unless the disk
+ * will not take it. Only the server's own 401 ends a session, everything else
+ * leaves it for the next try.
  */
 @Singleton
 class SessionRefresher internal constructor(
@@ -56,6 +56,8 @@ class SessionRefresher internal constructor(
     private val store: SessionTokenStore,
     private val wallClockMs: () -> Long,
     private val elapsedMs: () -> Long,
+    private val confirmRefusalAfterMs: Long = 1_500L,
+    private val firstSaveRetryMs: Long = 5_000L,
 ) {
     @Inject constructor(auth: AuthInterceptor, settingsManager: SettingsManager) :
         this(auth, settingsManager, { System.currentTimeMillis() }, { SystemClock.elapsedRealtime() })
@@ -64,9 +66,12 @@ class SessionRefresher internal constructor(
     private class Renewal(val bearer: String, val atMs: Long, val lifetimeMs: Long)
 
     private val json = Json { ignoreUnknownKeys = true; isLenient = true; coerceInputValues = true }
-    private val thread = ThreadPoolExecutor(1, 1, 10, TimeUnit.SECONDS, LinkedBlockingQueue()) { work ->
+    private val thread = ScheduledThreadPoolExecutor(1) { work ->
         Thread(work, "session-refresh").apply { isDaemon = true }
-    }.apply { allowCoreThreadTimeOut(true) }
+    }.apply {
+        setKeepAliveTime(10, TimeUnit.SECONDS)
+        allowCoreThreadTimeOut(true)
+    }
 
     @Volatile private var client: OkHttpClient? = null
 
@@ -74,11 +79,13 @@ class SessionRefresher internal constructor(
     private var flight: Flight? = null
     private var pausedSession: String? = null
     private var pausedUntilMs = 0L
+    private var pausedAtLeastUntilMs = 0L
+    // The access token the server has refused while no new one could be had.
+    private var spentBearer: String? = null
     private var lastRenewal: Renewal? = null
 
-    // A pair the server issued that did not reach the disk. It is saved
-    // before the server is asked again, since the stored one is spent. Only
-    // touched on [thread].
+    // Tokens in use that did not reach the disk yet. What is stored there is
+    // spent, so the write is tried until it lands. Only touched on [thread].
     private var unsaved: Pair<String, SessionTokens>? = null
 
     /**
@@ -103,12 +110,29 @@ class SessionRefresher internal constructor(
             .build()
     }
 
-    /** Whether [scope]'s access token is about to run out, so renewing first saves a refused request. */
+    /** Whether [scope]'s access token is spent or about to run out, so renewing first saves a refused request. */
     internal fun isRenewalDue(scope: AuthInterceptor.Scope): Boolean {
         val tokens = scope.tokens ?: return false
-        if (tokens.refreshToken == null || tokens.expiresAtMs <= 0L) return false
+        if (tokens.refreshToken == null) return false
+        if (isSpent(scope)) return true
+        if (tokens.expiresAtMs <= 0L) return false
         val early = minOf(RENEW_EARLY_MS, tokens.lifetimeMs / 5)
         return wallClockMs() >= tokens.expiresAtMs - early
+    }
+
+    /** Whether [scope]'s access token has run out, or was refused with no new one to be had. */
+    internal fun isSpent(scope: AuthInterceptor.Scope): Boolean {
+        val expiresAtMs = scope.tokens?.expiresAtMs ?: 0L
+        return (expiresAtMs > 0L && wallClockMs() >= expiresAtMs) || synchronized(lock) { spentBearer == scope.bearer }
+    }
+
+    internal fun markSpent(scope: AuthInterceptor.Scope) = synchronized(lock) { spentBearer = scope.bearer }
+
+    /** The legacy token does not carry [scope] any more, so a renewal is wanted again soon. */
+    internal fun legacyTokenRefused(scope: AuthInterceptor.Scope) = synchronized(lock) {
+        if (pausedSession == scope.token) {
+            pausedUntilMs = maxOf(pausedAtLeastUntilMs, minOf(pausedUntilMs, elapsedMs() + RETRY_PAUSE_MS))
+        }
     }
 
     /**
@@ -157,8 +181,7 @@ class SessionRefresher internal constructor(
         if (scope.tokens?.refreshToken == null) return
         thread.execute {
             try {
-                val refreshToken = unsaved?.takeIf { it.first == scope.token }?.second?.refreshToken
-                    ?: auth.newestTokens(scope.token, scope.tokens)?.refreshToken
+                val refreshToken = auth.newestTokens(scope.token, scope.tokens)?.refreshToken
                 val url = scope.serverRoute("logout")
                 if (refreshToken != null && url != null) {
                     client?.newBuilder()?.callTimeout(10, TimeUnit.SECONDS)?.build()
@@ -171,9 +194,9 @@ class SessionRefresher internal constructor(
     }
 
     private fun runRenewal(scope: AuthInterceptor.Scope): RenewalOutcome {
-        var pauseMs = RETRY_PAUSE_MS
+        var askedPauseMs = 0L
         val outcome = try {
-            renewOnThread(scope) { pauseMs = it }
+            renewOnThread(scope) { askedPauseMs = it }
         } catch (e: Exception) {
             // The class only. Messages can quote a header.
             Log.w(TAG, "renew: ${e.javaClass.simpleName}")
@@ -182,77 +205,120 @@ class SessionRefresher internal constructor(
         synchronized(lock) {
             flight = null
             if (outcome == RenewalOutcome.UNAVAILABLE) {
+                val pauseMs = if (scope.tokens?.legacyToken != null) LEGACY_CARRIES_PAUSE_MS else RETRY_PAUSE_MS
                 pausedSession = scope.token
-                pausedUntilMs = elapsedMs() + pauseMs
+                pausedAtLeastUntilMs = elapsedMs() + askedPauseMs
+                pausedUntilMs = elapsedMs() + maxOf(pauseMs, askedPauseMs)
             }
         }
         return outcome
     }
 
+    /** What the server said to one refresh token. */
+    private sealed interface Answer {
+        class Renewed(val tokens: SessionTokens) : Answer
+        data object Refused : Answer
+        data object NoVerdict : Answer
+    }
+
     private fun renewOnThread(scope: AuthInterceptor.Scope, pauseFor: (Long) -> Unit): RenewalOutcome {
-        unsaved?.let { (session, tokens) ->
-            if (session == scope.token) return adopt(scope, tokens)
-            unsaved = null
-        }
         val tokens = scope.tokens ?: return RenewalOutcome.ENDED
         val refreshToken = tokens.refreshToken ?: return RenewalOutcome.ENDED
-        val url = scope.serverRoute("auth/refresh") ?: return RenewalOutcome.UNAVAILABLE
-        val http = client ?: return RenewalOutcome.UNAVAILABLE
-
-        val requestedAtMs = wallClockMs()
-        http.newCall(refreshTokenRequest(url, refreshToken)).execute().use { response ->
-            if (response.isSuccessful) {
-                val renewed = json.decodeFromString<LoginResponse>(response.body?.string().orEmpty())
-                    .user?.sessionTokens(requestedAtMs)
-                if (renewed?.refreshToken == null) return RenewalOutcome.UNAVAILABLE
-                return adopt(scope, renewed)
-            }
-            if (response.code == 429) {
-                val askedMs = response.header("Retry-After")?.trim()?.toLongOrNull()?.times(1000)
-                pauseFor((askedMs ?: RATE_LIMIT_PAUSE_MS).coerceIn(RETRY_PAUSE_MS, MAX_PAUSE_MS))
-            }
-            // Audiobookshelf says why in JSON. A 401 page is a proxy's own
-            // sign-in in front of the server, and no verdict on this session.
-            if (response.code != 401 || !isAudiobookshelfRefusal(response.body?.string().orEmpty())) {
-                return RenewalOutcome.UNAVAILABLE
-            }
-        }
-
-        Log.i(TAG, "renew: the server refused the refresh token")
         val legacyToken = tokens.legacyToken
-        val left = if (legacyToken != null) {
-            SessionTokens(accessToken = legacyToken, refreshToken = null)
-        } else {
-            tokens.copy(refreshToken = null)
+
+        var answer = ask(scope, refreshToken, pauseFor)
+        if (answer == Answer.Refused && legacyToken == null) {
+            // 3.0 gives this same answer when something inside its refresh
+            // route fails, and nothing is left to sign in with after it. So
+            // a refusal counts once the server has repeated it.
+            Thread.sleep(confirmRefusalAfterMs)
+            if (auth.currentScope?.token != scope.token) return RenewalOutcome.SUPERSEDED
+            answer = ask(scope, refreshToken, pauseFor)
         }
-        // Nothing is lost if this write fails. The next start asks the server
-        // again and gets the same refusal.
-        val current = try {
-            runBlocking { store.saveRenewedTokens(scope.token, left) }
-        } catch (e: Exception) {
-            Log.w(TAG, "renew: ${e.javaClass.simpleName}")
-            true
-        }
-        auth.setRenewedTokens(scope.token, left)
-        return when {
-            !current -> RenewalOutcome.SUPERSEDED
-            legacyToken != null -> RenewalOutcome.RENEWED
-            else -> RenewalOutcome.ENDED
+        return when (answer) {
+            is Answer.Renewed -> if (adopt(scope, answer.tokens)) RenewalOutcome.RENEWED else RenewalOutcome.SUPERSEDED
+            Answer.NoVerdict -> RenewalOutcome.UNAVAILABLE
+            Answer.Refused -> {
+                Log.i(TAG, "renew: the server refused the refresh token")
+                val left = if (legacyToken != null) {
+                    SessionTokens(accessToken = legacyToken, refreshToken = null)
+                } else {
+                    tokens.copy(refreshToken = null)
+                }
+                when {
+                    !adopt(scope, left) -> RenewalOutcome.SUPERSEDED
+                    legacyToken != null -> RenewalOutcome.RENEWED
+                    else -> RenewalOutcome.ENDED
+                }
+            }
         }
     }
 
-    /** Disk first, then use. A failed write throws and is tried again before the next refresh. */
-    private fun adopt(scope: AuthInterceptor.Scope, renewed: SessionTokens): RenewalOutcome {
-        unsaved = scope.token to renewed
-        val current = runBlocking { store.saveRenewedTokens(scope.token, renewed) }
-        unsaved = null
+    private fun ask(scope: AuthInterceptor.Scope, refreshToken: String, pauseFor: (Long) -> Unit): Answer {
+        val url = scope.serverRoute("auth/refresh") ?: return Answer.NoVerdict
+        val http = client ?: return Answer.NoVerdict
+        val requestedAtMs = wallClockMs()
+        return http.newCall(refreshTokenRequest(url, refreshToken)).execute().use { response ->
+            when {
+                response.isSuccessful -> {
+                    json.decodeFromString<LoginResponse>(response.body?.string().orEmpty())
+                        .user?.sessionTokens(requestedAtMs)
+                        ?.takeIf { it.refreshToken != null }
+                        ?.let(Answer::Renewed)
+                        ?: Answer.NoVerdict
+                }
+                response.code == 429 -> {
+                    val askedMs = response.header("Retry-After")?.trim()?.toLongOrNull()?.times(1000)
+                    pauseFor((askedMs ?: RATE_LIMIT_PAUSE_MS).coerceIn(RETRY_PAUSE_MS, MAX_PAUSE_MS))
+                    Answer.NoVerdict
+                }
+                // Audiobookshelf says why in JSON. A 401 page is a proxy's own
+                // sign-in in front of the server, and no verdict on this session.
+                response.code == 401 && isAudiobookshelfRefusal(response.body?.string().orEmpty()) -> Answer.Refused
+                else -> Answer.NoVerdict
+            }
+        }
+    }
+
+    /**
+     * Stores [tokens], then puts them in use. They are used even when the
+     * write fails (full storage): the server has spent the stored ones, so
+     * holding these back would only cut the user off. False when [scope] is
+     * not the stored sign-in any more.
+     */
+    private fun adopt(scope: AuthInterceptor.Scope, tokens: SessionTokens): Boolean {
+        auth.noteRenewedTokens(scope.token, tokens)
+        unsaved = scope.token to tokens
+        val current = saveUnsaved(firstSaveRetryMs)
         synchronized(lock) {
-            lastRenewal = Renewal(renewed.accessToken, elapsedMs(), renewed.lifetimeMs)
+            if (tokens.refreshToken != null) {
+                lastRenewal = Renewal(tokens.accessToken, elapsedMs(), tokens.lifetimeMs)
+            }
             // Also when another sign-in is stored by now: if that one fails and
             // this one is put back, it has to come back with these tokens.
-            auth.setRenewedTokens(scope.token, renewed)
+            auth.setRenewedTokens(scope.token, tokens)
         }
-        return if (current) RenewalOutcome.RENEWED else RenewalOutcome.SUPERSEDED
+        return current
+    }
+
+    /**
+     * Writes [unsaved] to disk, and tries again later if that fails. False
+     * only when its sign-in is no longer the stored one, which drops it.
+     */
+    private fun saveUnsaved(retryInMs: Long): Boolean {
+        val (session, tokens) = unsaved ?: return true
+        val current = try {
+            runBlocking { store.saveRenewedTokens(session, tokens) }
+        } catch (e: Exception) {
+            Log.w(TAG, "save: ${e.javaClass.simpleName}, trying again")
+            thread.schedule({
+                // A newer pair has a retry of its own.
+                if (unsaved?.second === tokens) saveUnsaved(minOf(retryInMs * 2, MAX_SAVE_RETRY_MS))
+            }, retryInMs, TimeUnit.MILLISECONDS)
+            return true
+        }
+        unsaved = null
+        return current
     }
 
     private fun isAudiobookshelfRefusal(body: String): Boolean = try {
@@ -278,6 +344,10 @@ class SessionRefresher internal constructor(
 
         /** After a try with no verdict, so a screen of covers does not queue up a try each. */
         const val RETRY_PAUSE_MS = 5_000L
+
+        /** The legacy token carries the session meanwhile, so there is no hurry. */
+        const val LEGACY_CARRIES_PAUSE_MS = 10 * 60_000L
+        const val MAX_SAVE_RETRY_MS = 5 * 60_000L
         const val RATE_LIMIT_PAUSE_MS = 60_000L
         const val MAX_PAUSE_MS = 10 * 60_000L
 

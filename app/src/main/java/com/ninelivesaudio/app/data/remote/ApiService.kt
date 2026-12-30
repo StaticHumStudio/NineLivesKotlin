@@ -291,7 +291,7 @@ class ApiService @Inject constructor(
                             expected = it,
                             replacement = previousToken,
                             replacementServerUrl = previousTokenServerUrl,
-                            replacementTokens = newestTokens(previousToken, previousTokens),
+                            replacementTokens = { newestTokens(previousToken, previousTokens) },
                         )
                     }
                 }
@@ -389,10 +389,10 @@ class ApiService @Inject constructor(
                 fun putRuntimeAuthBack(token: String?) =
                     authInterceptor.setToken(token, previousTokenServerUrl, newestTokens(token, previousTokens))
                 suspend fun putStoredTokenBack(expected: String, token: String?) {
-                    val tokens = newestTokens(token, previousTokens)
-                    check(settingsManager.replaceAuthTokenIfCurrent(expected, token, previousTokenServerUrl, tokens)) {
-                        "Auth session changed during token rollback"
+                    val restored = settingsManager.replaceAuthTokenIfCurrent(expected, token, previousTokenServerUrl) {
+                        newestTokens(token, previousTokens)
                     }
+                    check(restored) { "Auth session changed during token rollback" }
                 }
                 try {
                     previousToken?.let { settingsManager.persistAuthTokenServerBinding(it, previousSettings.serverUrl) }

@@ -89,19 +89,28 @@ sealed interface LocalSessionSync {
     /** The server no longer has the book. */
     data object ItemGone : LocalSessionSync
 
+    /**
+     * The server has the book and will not take listening for it from this
+     * user, who lost access to it (or the session is another user's). Access
+     * can come back, so the listening is kept.
+     */
+    data object Refused : LocalSessionSync
+
     /** No answer, or one that cannot be read. Try again later. */
     data object Unavailable : LocalSessionSync
 }
 
 /**
  * Read the server's per session results. An answer that does not account for
- * every session sent is no answer. Audiobookshelf fails a session only when
- * the book or its library is gone, and a delivery carries one book, so all
- * sessions failing means the book is gone.
+ * every session sent is no answer. Audiobookshelf fails a session with no
+ * status code when the book or its library is gone, and a delivery carries
+ * one book, so all sessions failing that way means the book is gone. A failure
+ * with a status code (403) is about the user, and says nothing of the kind.
  */
 internal fun localSessionSyncOutcome(sent: Int, results: List<LocalSessionResult>?): LocalSessionSync = when {
     results == null || results.size != sent || sent == 0 -> LocalSessionSync.Unavailable
     results.all { it.success } -> LocalSessionSync.Delivered(results.map { it.progressSynced })
+    results.any { !it.success && it.statusCode != null && it.statusCode != 404 } -> LocalSessionSync.Refused
     results.none { it.success } -> LocalSessionSync.ItemGone
     else -> LocalSessionSync.Unavailable
 }

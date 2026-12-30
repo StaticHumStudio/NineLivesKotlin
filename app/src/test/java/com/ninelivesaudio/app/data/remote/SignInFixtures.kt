@@ -55,6 +55,11 @@ internal class FakeAudiobookshelf(@Volatile var generation: Generation) : Closea
     /** Runs before /api/authorize is answered. */
     @Volatile var beforeAuthorizeAnswer: () -> Unit = {}
 
+    /** Answers for the offline session sync, by book. A book not listed is taken. */
+    val sessionFailures = ConcurrentHashMap<String, String>()
+    /** The books each offline session sync carried, in order. */
+    val sessionSyncs = CopyOnWriteArrayList<String>()
+
     fun requests(path: String) = seen.filter { it.path == path }
     fun expireAccessTokens() = liveAccess.clear()
     fun forgetSessions() = liveRefresh.clear()
@@ -105,6 +110,13 @@ internal class FakeAudiobookshelf(@Volatile var generation: Generation) : Closea
             !accepts(bearer) -> 401 to "Unauthorized"
             // Every version answers GET here with 404 once the bearer is good.
             path == "/api/authorize" -> 404 to "Not Found"
+            path == "/api/session/local-all" -> {
+                val items = Regex(""""libraryItemId":"([^"]+)"""").findAll(body).map { it.groupValues[1] }.toList()
+                sessionSyncs += items.distinct()
+                200 to items.joinToString(",", """{"results":[""", "]}") {
+                    sessionFailures[it] ?: """{"id":"s","success":true,"progressSynced":true}"""
+                }
+            }
             path == "/api/me" -> 200 to """{"id":"user-1","mediaProgress":[],"bookmarks":[]}"""
             path == "/audio/moved" -> { exchange.responseHeaders.add("Location", "/audio/track"); 302 to "" }
             else -> 200 to "ok"

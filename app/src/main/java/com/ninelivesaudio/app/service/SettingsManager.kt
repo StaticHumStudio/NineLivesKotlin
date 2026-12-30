@@ -1,9 +1,12 @@
 package com.ninelivesaudio.app.service
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.util.Log
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import com.ninelivesaudio.app.data.remote.SessionTokenStore
+import com.ninelivesaudio.app.data.remote.SessionTokens
 import com.ninelivesaudio.app.domain.model.AppSettings
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
@@ -23,6 +26,17 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 private const val TAG = "SettingsManager"
+
+private fun openEncryptedPrefs(context: Context): SharedPreferences =
+    EncryptedSharedPreferences.create(
+        context,
+        "nine_lives_secure_prefs",
+        MasterKey.Builder(context)
+            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+            .build(),
+        EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+        EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
+    )
 
 internal fun requireSuccessfulSettingsCommit(committed: Boolean) {
     check(committed) { "Encrypted settings commit failed" }
@@ -163,9 +177,12 @@ internal class SerializedSettingsState<T>(
  * is imported and deleted.
  */
 @Singleton
-class SettingsManager @Inject constructor(
-    @ApplicationContext private val context: Context,
-) {
+class SettingsManager internal constructor(
+    private val context: Context,
+    openSecurePrefs: () -> SharedPreferences,
+) : SessionTokenStore {
+    @Inject constructor(@ApplicationContext context: Context) : this(context, { openEncryptedPrefs(context) })
+
     private val json = Json {
         ignoreUnknownKeys = true
         prettyPrint = true
@@ -180,21 +197,7 @@ class SettingsManager @Inject constructor(
         get() = File(legacySettingsDir, "settings.json")
 
     // Encrypted SharedPreferences for all secure data
-    private val masterKey by lazy {
-        MasterKey.Builder(context)
-            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-            .build()
-    }
-
-    private val encryptedPrefs by lazy {
-        EncryptedSharedPreferences.create(
-            context,
-            "nine_lives_secure_prefs",
-            masterKey,
-            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
-        )
-    }
+    private val encryptedPrefs by lazy(openSecurePrefs)
 
     private val _settings = MutableStateFlow(AppSettings())
     val settings: StateFlow<AppSettings> = _settings.asStateFlow()
@@ -443,7 +446,19 @@ class SettingsManager @Inject constructor(
     // ─── Auth Token ──────────────────────────────────────────────────────
 
     companion object {
+        // What the rest of the app knows the sign-in by. For an API key, or a
+        // server older than 2.26, it is also the bearer the server gets. For a
+        // sign-in with renewable tokens it is a random id, and the bearer is
+        // KEY_ACCESS_TOKEN, so a renewed token never looks like a new sign-in.
         private const val KEY_AUTH_TOKEN = "auth_token"
+        // The renewable tokens, and the KEY_AUTH_TOKEN they belong to. They
+        // follow KEY_AUTH_TOKEN_SERVER_URL and are written in one commit.
+        private const val KEY_TOKENS_SESSION = "auth_tokens_session"
+        private const val KEY_ACCESS_TOKEN = "auth_access_token"
+        private const val KEY_REFRESH_TOKEN = "auth_refresh_token"
+        private const val KEY_LEGACY_TOKEN = "auth_legacy_token"
+        private const val KEY_ACCESS_LIFETIME = "auth_access_lifetime_ms"
+        private const val KEY_ACCESS_EXPIRES_AT = "auth_access_expires_at_ms"
         private const val KEY_AUTH_TOKEN_SERVER_URL = "auth_token_server_url"
         // The Audiobookshelf user the stored token signs in as. Removed with
         // every token change, so it never outlives the session it came from.
@@ -477,6 +492,47 @@ class SettingsManager @Inject constructor(
             .commit()
     }
 
+    private fun SharedPreferences.Editor.putTokens(sessionId: String, tokens: SessionTokens?): SharedPreferences.Editor =
+        if (tokens == null) {
+            remove(KEY_TOKENS_SESSION).remove(KEY_ACCESS_TOKEN).remove(KEY_REFRESH_TOKEN)
+                .remove(KEY_LEGACY_TOKEN).remove(KEY_ACCESS_LIFETIME).remove(KEY_ACCESS_EXPIRES_AT)
+        } else {
+            putString(KEY_TOKENS_SESSION, sessionId)
+                .putString(KEY_ACCESS_TOKEN, tokens.accessToken)
+                .putString(KEY_REFRESH_TOKEN, tokens.refreshToken)
+                .putString(KEY_LEGACY_TOKEN, tokens.legacyToken)
+                .putLong(KEY_ACCESS_LIFETIME, tokens.lifetimeMs)
+                .putLong(KEY_ACCESS_EXPIRES_AT, tokens.expiresAtMs)
+        }
+
+    /** The renewable tokens of the sign-in [sessionId], or null when it has none. */
+    internal suspend fun getSessionTokens(sessionId: String): SessionTokens? = withContext(Dispatchers.IO) {
+        if (encryptedPrefs.getString(KEY_TOKENS_SESSION, null) != sessionId) return@withContext null
+        val accessToken = encryptedPrefs.getString(KEY_ACCESS_TOKEN, null) ?: return@withContext null
+        SessionTokens(
+            accessToken = accessToken,
+            refreshToken = encryptedPrefs.getString(KEY_REFRESH_TOKEN, null),
+            legacyToken = encryptedPrefs.getString(KEY_LEGACY_TOKEN, null),
+            lifetimeMs = encryptedPrefs.getLong(KEY_ACCESS_LIFETIME, 0L),
+            expiresAtMs = encryptedPrefs.getLong(KEY_ACCESS_EXPIRES_AT, 0L),
+        )
+    }
+
+    /**
+     * Stores renewed tokens for [sessionId], only while it is still the
+     * signed-in one, so a sign-out or another sign-in that landed first wins.
+     * The user id, server binding and hasAuthToken stay as they are: this is
+     * the same sign-in. Throws when the write did not reach the disk.
+     */
+    override suspend fun saveRenewedTokens(sessionId: String, tokens: SessionTokens): Boolean =
+        withContext(Dispatchers.IO) {
+            authTokenMutex.withLock {
+                if (encryptedPrefs.getString(KEY_AUTH_TOKEN, null) != sessionId) return@withLock false
+                requireSuccessfulSettingsCommit(encryptedPrefs.edit().putTokens(sessionId, tokens).commit())
+                true
+            }
+        }
+
     suspend fun getAuthToken(): String? = withContext(Dispatchers.IO) {
         encryptedPrefs.getString(KEY_AUTH_TOKEN, null)
     }
@@ -497,7 +553,11 @@ class SettingsManager @Inject constructor(
         }
     }
 
-    suspend fun saveAuthToken(token: String, serverUrl: String) = withContext(Dispatchers.IO) {
+    internal suspend fun saveAuthToken(
+        token: String,
+        serverUrl: String,
+        tokens: SessionTokens? = null,
+    ) = withContext(Dispatchers.IO) {
         authTokenMutex.withLock {
             persistAuthTokenChange(
                 token = token,
@@ -508,6 +568,7 @@ class SettingsManager @Inject constructor(
                     } else {
                         editor.putString(KEY_AUTH_TOKEN, sanitized).putString(KEY_AUTH_TOKEN_SERVER_URL, serverUrl)
                     }
+                    editor.putTokens(sanitized.orEmpty(), tokens.takeIf { sanitized != null })
                     editor.remove(KEY_AUTH_USER_ID)
                     editor.commit()
                 },
@@ -522,6 +583,7 @@ class SettingsManager @Inject constructor(
                 token = null,
                 commit = {
                     encryptedPrefs.edit().remove(KEY_AUTH_TOKEN).remove(KEY_AUTH_TOKEN_SERVER_URL)
+                        .putTokens("", null)
                         .remove(KEY_AUTH_USER_ID).commit()
                 },
                 publish = { _hasAuthToken.value = it },
@@ -529,7 +591,12 @@ class SettingsManager @Inject constructor(
         }
     }
 
-    suspend fun replaceAuthTokenIfCurrent(expected: String, replacement: String?, replacementServerUrl: String): Boolean =
+    internal suspend fun replaceAuthTokenIfCurrent(
+        expected: String,
+        replacement: String?,
+        replacementServerUrl: String,
+        replacementTokens: SessionTokens? = null,
+    ): Boolean =
         withContext(Dispatchers.IO) {
             authTokenMutex.withLock {
                 if (encryptedPrefs.getString(KEY_AUTH_TOKEN, null) != expected.trim()) {
@@ -544,6 +611,7 @@ class SettingsManager @Inject constructor(
                         } else {
                             editor.putString(KEY_AUTH_TOKEN, sanitized).putString(KEY_AUTH_TOKEN_SERVER_URL, replacementServerUrl)
                         }
+                        editor.putTokens(sanitized.orEmpty(), replacementTokens.takeIf { sanitized != null })
                         editor.remove(KEY_AUTH_USER_ID)
                         editor.commit()
                     },

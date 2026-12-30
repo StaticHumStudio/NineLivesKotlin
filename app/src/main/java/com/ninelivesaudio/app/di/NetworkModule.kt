@@ -8,6 +8,8 @@ import com.ninelivesaudio.app.data.remote.DynamicBaseUrlInterceptor
 import com.ninelivesaudio.app.data.remote.ServerClock
 import com.ninelivesaudio.app.data.remote.ServerClockInterceptor
 import com.ninelivesaudio.app.data.remote.ServerCoverUrlInterceptor
+import com.ninelivesaudio.app.data.remote.SessionRefreshInterceptor
+import com.ninelivesaudio.app.data.remote.SessionRefresher
 import com.ninelivesaudio.app.data.remote.SelfSignedCertTrustManager.configureSelfSignedCerts
 import com.ninelivesaudio.app.service.SettingsManager
 import dagger.Module
@@ -43,12 +45,16 @@ object NetworkModule {
         dynamicBaseUrlInterceptor: DynamicBaseUrlInterceptor,
         settingsManager: SettingsManager,
         serverClockInterceptor: ServerClockInterceptor = ServerClockInterceptor(ServerClock(settingsManager)),
+        sessionRefresher: SessionRefresher = SessionRefresher(authInterceptor, settingsManager),
     ): OkHttpClient {
         val builder = OkHttpClient.Builder()
             .addInterceptor(dynamicBaseUrlInterceptor)
             // After the base URL step, before auth: a cover stored with an old
             // server address goes to the current one and gets its token.
             .addInterceptor(ServerCoverUrlInterceptor { settingsManager.currentSettings.serverUrl })
+            // Once the address is final, so a token is only renewed for a
+            // request to the server it belongs to.
+            .addInterceptor(SessionRefreshInterceptor(authInterceptor, sessionRefresher))
             .addNetworkInterceptor(authInterceptor)
             // Every response from the server tells how far the phone's clock
             // is from its own (#118).
@@ -68,6 +74,7 @@ object NetworkModule {
             .readTimeout(60, TimeUnit.SECONDS)
             .writeTimeout(30, TimeUnit.SECONDS)
             .build()
+            .also(sessionRefresher::attach)
     }
 
     @Provides

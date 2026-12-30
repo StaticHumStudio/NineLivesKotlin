@@ -59,6 +59,18 @@ class LibraryOfflineEmptyCopyTest {
         assertNull(syncWarningMessage(SyncResult.SUCCESS, true))
     }
 
+    @Test
+    fun `a refused sign-in says to sign in again, not to check the connection`() {
+        assertTrue(syncFailedOnSignIn("libraries: HTTP 401"))
+        assertFalse(syncFailedOnSignIn("libraries: HTTP 500"))
+        assertFalse(syncFailedOnSignIn(null))
+        assertEquals(
+            "Your sign in has expired. Sign in again in Settings. Showing saved books.",
+            syncWarningMessage(SyncResult.FAILED, true, signInRefused = true),
+        )
+        assertNull(syncWarningMessage(SyncResult.SUCCESS, true, signInRefused = true))
+    }
+
     private fun record(seq: Long, result: SyncResult) = LastSyncRecord(
         result = result, libraryCount = 1, bookCount = 9, completedAtMs = 0L, outcomeSequence = seq,
     )

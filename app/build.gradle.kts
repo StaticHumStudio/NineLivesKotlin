@@ -98,6 +98,12 @@ android {
         buildConfig = true
     }
 
+    // Unit tests run the real settings and sign-in classes, which log. The
+    // plain android.jar throws on every call, so its stubs return defaults.
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
+
     // The exported Room schemas, so MigrationTestHelper can build a database
     // at any old version in instrumented migration tests.
     sourceSets {

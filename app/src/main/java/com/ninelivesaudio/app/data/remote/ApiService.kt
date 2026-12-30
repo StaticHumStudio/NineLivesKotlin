@@ -11,6 +11,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.time.Duration.Companion.seconds
@@ -231,6 +232,7 @@ class ApiService @Inject constructor(
     private val api: AudiobookshelfApi,
     private val authInterceptor: AuthInterceptor,
     private val settingsManager: SettingsManager,
+    private val sessionRefresher: SessionRefresher = SessionRefresher(authInterceptor, settingsManager),
 ) {
     companion object {
         private const val TAG = "ApiService"
@@ -270,14 +272,23 @@ class ApiService @Inject constructor(
                 val previousSettings = settingsManager.currentSettings
                 val restorePreviousAuth = authInterceptor.restorePoint()
                 var previousToken: String? = null
+                var previousTokens: SessionTokens? = null
                 var previousTokenServerUrl = previousSettings.serverUrl
                 var attemptedToken: String? = null
                 suspend fun restorePreviousSettings() {
                     settingsManager.updateSettings { keepingLatestPlaybackSpeed(previousSettings, it) }
-                    attemptedToken?.let { settingsManager.replaceAuthTokenIfCurrent(it, previousToken, previousTokenServerUrl) }
+                    attemptedToken?.let {
+                        settingsManager.replaceAuthTokenIfCurrent(
+                            expected = it,
+                            replacement = previousToken,
+                            replacementServerUrl = previousTokenServerUrl,
+                            replacementTokens = newestTokens(previousToken, previousTokens),
+                        )
+                    }
                 }
                 try {
                     previousToken = settingsManager.getAuthToken()
+                    previousTokens = previousToken?.let { settingsManager.getSessionTokens(it) }
                     previousToken?.let { settingsManager.persistAuthTokenServerBinding(it, previousSettings.serverUrl) }
                     previousTokenServerUrl = settingsManager.getAuthTokenServerUrl() ?: previousSettings.serverUrl
                     val normalizedUrl = normalizeServerUrl(serverUrl)
@@ -289,6 +300,7 @@ class ApiService @Inject constructor(
                     }
                     recordAuthMutation()
 
+                    val requestedAtMs = System.currentTimeMillis()
                     val response = api.login(LoginRequest(normalizedUsername, password))
 
                     if (!response.isSuccessful) {
@@ -305,7 +317,16 @@ class ApiService @Inject constructor(
                     }
 
                     val loginResponse = response.body()
-                    val token = loginResponse?.user?.token
+                    // 2.26 to 2.39 send both kinds of token. The renewable pair
+                    // is taken, so the server moving to 3.0, which has dropped
+                    // the old kind, does not sign the user out. Without a
+                    // refresh token the old kind is the one that lasts.
+                    val legacyToken = loginResponse?.user?.token?.trim()?.takeIf { it.isNotEmpty() }
+                    val tokens = loginResponse?.user?.sessionTokens(requestedAtMs)
+                        ?.takeIf { it.refreshToken != null || legacyToken == null }
+                    // With renewable tokens the sign-in goes by an id of its
+                    // own, because its bearer changes and it does not.
+                    val token = if (tokens != null) "session-${UUID.randomUUID()}" else legacyToken
 
                     if (token.isNullOrEmpty()) {
                         lastError = "Server response did not contain authentication token"
@@ -323,12 +344,12 @@ class ApiService @Inject constructor(
                     // Retain the prior full scope if secure persistence fails.
                     attemptedToken = token
                     applyAuthTokenMutation(
-                        updateRuntimeAuth = { authInterceptor.setToken(token, normalizedUrl) },
+                        updateRuntimeAuth = { authInterceptor.setToken(token, normalizedUrl, tokens) },
                         recordMutation = { recordAuthMutation() },
-                        persistSecureStorage = { settingsManager.saveAuthToken(token, normalizedUrl) },
+                        persistSecureStorage = { settingsManager.saveAuthToken(token, normalizedUrl, tokens) },
                     )
                     // Unsent progress is kept per signed-in user (#118).
-                    loginResponse.user?.id?.let { settingsManager.saveAuthUserIdIfCurrent(token, it) }
+                    loginResponse?.user?.id?.let { settingsManager.saveAuthUserIdIfCurrent(token, it) }
 
                     lastError = null
                     CredentialLoginResult.SUCCESS
@@ -353,8 +374,17 @@ class ApiService @Inject constructor(
             authMutationMutex.withLock {
                 val previousSettings = settingsManager.currentSettings
                 val previousToken = settingsManager.getAuthToken()
+                val previousTokens = previousToken?.let { settingsManager.getSessionTokens(it) }
                 val previousTokenServerUrl = settingsManager.getAuthTokenServerUrl() ?: previousSettings.serverUrl
                 val normalizedToken = token.trim()
+                fun putRuntimeAuthBack(token: String?) =
+                    authInterceptor.setToken(token, previousTokenServerUrl, newestTokens(token, previousTokens))
+                suspend fun putStoredTokenBack(expected: String, token: String?) {
+                    val tokens = newestTokens(token, previousTokens)
+                    check(settingsManager.replaceAuthTokenIfCurrent(expected, token, previousTokenServerUrl, tokens)) {
+                        "Auth session changed during token rollback"
+                    }
+                }
                 try {
                     previousToken?.let { settingsManager.persistAuthTokenServerBinding(it, previousSettings.serverUrl) }
                     val normalizedUrl = normalizeServerUrl(serverUrl)
@@ -387,13 +417,9 @@ class ApiService @Inject constructor(
                                     previousToken = previousToken,
                                     attemptedToken = normalizedToken,
                                     readStoredToken = { settingsManager.getAuthToken() },
-                                    replaceStoredToken = { expected, replacement ->
-                                        check(settingsManager.replaceAuthTokenIfCurrent(expected, replacement, previousTokenServerUrl)) {
-                                            "Auth session changed during token rollback"
-                                        }
-                                    },
+                                    replaceStoredToken = ::putStoredTokenBack,
                                     restorePreviousSettings = { settingsManager.updateSettings { keepingLatestPlaybackSpeed(previousSettings, it) } },
-                                    restoreRuntimeAuth = { authInterceptor.setToken(it, previousTokenServerUrl) },
+                                    restoreRuntimeAuth = ::putRuntimeAuthBack,
                                     recordMutation = { recordAuthMutation() },
                                 )
                             }.onFailure { e ->
@@ -415,13 +441,9 @@ class ApiService @Inject constructor(
                             previousToken = previousToken,
                             attemptedToken = normalizedToken,
                             readStoredToken = { settingsManager.getAuthToken() },
-                            replaceStoredToken = { expected, replacement ->
-                                check(settingsManager.replaceAuthTokenIfCurrent(expected, replacement, previousTokenServerUrl)) {
-                                    "Auth session changed during token rollback"
-                                }
-                            },
+                            replaceStoredToken = ::putStoredTokenBack,
                             restorePreviousSettings = { settingsManager.updateSettings { keepingLatestPlaybackSpeed(previousSettings, it) } },
-                            restoreRuntimeAuth = { authInterceptor.setToken(it, previousTokenServerUrl) },
+                            restoreRuntimeAuth = ::putRuntimeAuthBack,
                             recordMutation = { recordAuthMutation() },
                         )
                     }.exceptionOrNull()?.let(e::addSuppressed)
@@ -431,6 +453,10 @@ class ApiService @Inject constructor(
             }
         }
     }
+
+    /** The previous sign-in's tokens as of now: they may have been renewed since they were read. */
+    private fun newestTokens(token: String?, known: SessionTokens?): SessionTokens? =
+        token?.let { authInterceptor.newestTokens(it, known) }
 
     private fun formatConnectionError(error: Exception): String {
         val mismatch = error.findFingerprintMismatch()
@@ -456,12 +482,19 @@ class ApiService @Inject constructor(
 
     suspend fun logout() {
         authMutationMutex.withLock {
-            applyAuthTokenMutation(
-                updateRuntimeAuth = { authInterceptor.setToken(null, "") },
-                recordMutation = { recordAuthMutation() },
-                persistSecureStorage = { settingsManager.clearAuthToken() },
-            )
+            signOutLocked()
         }
+    }
+
+    /** The phone signs out first and for certain. The server hears about it when it can. */
+    private suspend fun signOutLocked() {
+        val ended = authInterceptor.currentScope
+        applyAuthTokenMutation(
+            updateRuntimeAuth = { authInterceptor.setToken(null, "") },
+            recordMutation = { recordAuthMutation() },
+            persistSecureStorage = { settingsManager.clearAuthToken() },
+        )
+        ended?.let(sessionRefresher::endServerSession)
     }
 
     /**
@@ -518,11 +551,7 @@ class ApiService @Inject constructor(
             if (!authSessionMatches(expected, currentAuthSessionLocked(settingsManager.getAuthToken()))) {
                 return@withLock false
             }
-            applyAuthTokenMutation(
-                updateRuntimeAuth = { authInterceptor.setToken(null, "") },
-                recordMutation = { recordAuthMutation() },
-                persistSecureStorage = { settingsManager.clearAuthToken() },
-            )
+            signOutLocked()
             true
         }
 
@@ -600,7 +629,16 @@ class ApiService @Inject constructor(
                     if (!isCurrent()) return@withContext TokenValidationResult.UNREACHABLE
                     getCachedValidation(session, forceRefresh)?.let { return@withContext it }
 
-                    val result = validateTokenWithLightweightEndpoint()
+                    val answer = validateTokenWithLightweightEndpoint()
+                    // While the server still renews this sign-in, a refusal is
+                    // about something else (a proxy, a slow restart). Only the
+                    // refresh being refused ends it, and that leaves the
+                    // sign-in with nothing to renew.
+                    val result = if (answer == TokenValidationResult.INVALID && authInterceptor.canRenew(session.token)) {
+                        TokenValidationResult.UNREACHABLE
+                    } else {
+                        answer
+                    }
                     if (!isCurrent()) return@withContext TokenValidationResult.UNREACHABLE
                     cacheValidation(session, result)
                     result
@@ -673,6 +711,7 @@ class ApiService @Inject constructor(
                 // with a null token and poison every later validation.
                 var tokenReadable = true
                 var tokenServerUrl = ""
+                var tokens: SessionTokens? = null
                 val token = try {
                     settingsManager.getAuthToken()?.also { restored ->
                         var boundUrl = settingsManager.getAuthTokenServerUrl()
@@ -683,6 +722,7 @@ class ApiService @Inject constructor(
                             boundUrl = settingsManager.getAuthTokenServerUrl()
                         }
                         tokenServerUrl = boundUrl ?: ""
+                        tokens = settingsManager.getSessionTokens(restored)
                     }
                 } catch (cancellation: CancellationException) {
                     throw cancellation
@@ -691,7 +731,7 @@ class ApiService @Inject constructor(
                     tokenReadable = false
                     null
                 }
-                authInterceptor.setToken(token, tokenServerUrl)
+                authInterceptor.setToken(token, tokenServerUrl, tokens)
                 recordAuthMutation()
                 // Latch readiness only when the restore ran against healthy
                 // storage. A degraded run must stay retryable so the token

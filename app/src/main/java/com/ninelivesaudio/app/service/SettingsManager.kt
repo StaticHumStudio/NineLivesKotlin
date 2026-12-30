@@ -11,6 +11,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -218,6 +219,11 @@ class SettingsManager @Inject constructor(
 
     private val _hasAuthToken = MutableStateFlow(false)
     val hasAuthToken: StateFlow<Boolean> = _hasAuthToken.asStateFlow()
+
+    private val _authTokenVersion = MutableStateFlow(0)
+
+    /** Changes with every token stored, so logging in over an expired login is seen too. */
+    val authTokenVersion: StateFlow<Int> = _authTokenVersion.asStateFlow()
 
     /**
      * Serializes every hasAuthToken-affecting read-then-publish (loadSettings'
@@ -511,7 +517,7 @@ class SettingsManager @Inject constructor(
                     editor.remove(KEY_AUTH_USER_ID)
                     editor.commit()
                 },
-                publish = { _hasAuthToken.value = it },
+                publish = ::publishNewToken,
             )
         }
     }
@@ -547,11 +553,16 @@ class SettingsManager @Inject constructor(
                         editor.remove(KEY_AUTH_USER_ID)
                         editor.commit()
                     },
-                    publish = { _hasAuthToken.value = it },
+                    publish = ::publishNewToken,
                 )
                 true
             }
         }
+
+    private fun publishNewToken(present: Boolean) {
+        _hasAuthToken.value = present
+        _authTokenVersion.update { it + 1 }
+    }
 
     /** The signed-in Audiobookshelf user's id, or null when not known yet. */
     fun getAuthUserId(): String? =

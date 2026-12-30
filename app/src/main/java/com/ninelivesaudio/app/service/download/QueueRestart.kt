@@ -1,5 +1,7 @@
 package com.ninelivesaudio.app.service.download
 
+import com.ninelivesaudio.app.data.remote.TokenValidationResult
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
@@ -15,33 +17,71 @@ import java.util.UUID
  * Call [restart] once per app open, as soon as the server is reachable and
  * there is a login. That can be right away, or later while the app is still
  * open: the server flag is kept current by the connectivity monitor's own
- * checks, so nothing here polls. Leaving the app stops the wait.
+ * checks. [login] is null when signed out and changes with every new login,
+ * which gets a fresh try. Leaving the app, losing the server or a login change
+ * cancels a [restart] still waiting.
  */
 internal suspend fun restartQueueWhenServerIsReady(
     appInForeground: Flow<Boolean>,
     serverReachable: Flow<Boolean>,
-    signedIn: Flow<Boolean>,
+    login: Flow<Int?>,
     restart: suspend () -> Unit,
 ) {
     appInForeground.collectLatest { inForeground ->
         if (!inForeground) return@collectLatest
-        combine(serverReachable, signedIn) { reachable, login -> reachable && login }
+        combine(serverReachable, login) { reachable, current -> current.takeIf { reachable } }
             .distinctUntilChanged()
-            .collectLatest { ready -> if (ready) restart() }
+            .collectLatest { current -> if (current != null) restart() }
     }
 }
 
 /**
  * The last check before a restart. The reachable flag can be left over from
  * before the app went to the background, so [probeServer] asks again (sharing
- * the check the app open already started), and [loginAccepted] has the server
+ * the check the app open already started), and [checkLogin] has the server
  * confirm the login. Asks nothing when signed out.
  */
 internal suspend fun serverReadyForQueue(
     signedIn: Boolean,
     probeServer: suspend () -> Boolean,
-    loginAccepted: suspend () -> Boolean,
-): Boolean = signedIn && probeServer() && loginAccepted()
+    checkLogin: suspend () -> TokenValidationResult,
+): QueueReadiness = when {
+    !signedIn -> QueueReadiness.NO
+    !probeServer() -> QueueReadiness.TRY_LATER
+    else -> when (checkLogin()) {
+        TokenValidationResult.VALID -> QueueReadiness.READY
+        TokenValidationResult.INVALID -> QueueReadiness.NO
+        TokenValidationResult.UNREACHABLE -> QueueReadiness.TRY_LATER
+    }
+}
+
+/** Whether a restart may go ahead. [NO] stands until the login changes. */
+internal enum class QueueReadiness { READY, TRY_LATER, NO }
+
+/** Waits between tries. The last one repeats. */
+private val RESTART_RETRY_DELAYS_MS = listOf(15_000L, 30_000L, 60_000L, 120_000L)
+
+/**
+ * Call [restart] once [readiness] says so. A server that is still starting up
+ * can answer a ping before it can check a login, and nothing signals when that
+ * changes, so TRY_LATER asks again after a growing wait. Gives up as soon as
+ * there is nothing to restart for ([hasWork] false: paused or empty).
+ */
+internal suspend fun restartQueueOnceReady(
+    hasWork: suspend () -> Boolean,
+    readiness: suspend () -> QueueReadiness,
+    sleep: suspend (Long) -> Unit = { delay(it) },
+    restart: suspend () -> Unit,
+) {
+    var tries = 0
+    while (hasWork()) {
+        when (readiness()) {
+            QueueReadiness.READY -> return restart()
+            QueueReadiness.NO -> return
+            QueueReadiness.TRY_LATER -> sleep(RESTART_RETRY_DELAYS_MS[minOf(tries++, RESTART_RETRY_DELAYS_MS.lastIndex)])
+        }
+    }
+}
 
 /**
  * One run of a drain worker. The work id alone is not enough: at the

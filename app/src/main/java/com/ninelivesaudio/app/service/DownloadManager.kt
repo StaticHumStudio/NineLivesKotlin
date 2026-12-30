@@ -8,7 +8,6 @@ import com.ninelivesaudio.app.data.local.converter.toEntity
 import com.ninelivesaudio.app.data.local.dao.AudioBookDao
 import com.ninelivesaudio.app.data.local.dao.DownloadItemDao
 import com.ninelivesaudio.app.data.remote.ApiService
-import com.ninelivesaudio.app.data.remote.TokenValidationResult
 import com.ninelivesaudio.app.domain.model.AudioBook
 import com.ninelivesaudio.app.domain.model.DownloadItem
 import com.ninelivesaudio.app.domain.model.DownloadStatus
@@ -19,6 +18,7 @@ import com.ninelivesaudio.app.service.download.appOpenAction
 import com.ninelivesaudio.app.service.download.cancelMayTouchFiles
 import com.ninelivesaudio.app.service.download.DrainRun
 import com.ninelivesaudio.app.service.download.RunningDrain
+import com.ninelivesaudio.app.service.download.restartQueueOnceReady
 import com.ninelivesaudio.app.service.download.restartQueueWhenServerIsReady
 import com.ninelivesaudio.app.service.download.serverReadyForQueue
 import com.ninelivesaudio.app.service.download.DownloadEngine
@@ -195,7 +195,11 @@ class DownloadManager @Inject constructor(
     suspend fun restartQueueOnAppOpen() = restartQueueWhenServerIsReady(
         appInForeground = connectivityMonitor.isAppInForeground,
         serverReachable = connectivityMonitor.isServerReachable,
-        signedIn = combine(settingsManager.hasAuthToken, settingsManager.storageUnavailable) { _, _ -> signedIn() },
+        login = combine(
+            settingsManager.hasAuthToken,
+            settingsManager.storageUnavailable,
+            settingsManager.authTokenVersion,
+        ) { _, _, version -> version.takeIf { signedIn() } },
         restart = ::onAppOpened,
     )
 
@@ -208,16 +212,18 @@ class DownloadManager @Inject constructor(
      * queue back after Android refused the drain its foreground service.
      * Respects a paused queue, and the drain follows the usual Wi-Fi only and
      * free slot rules. The server is asked first, outside [rowMutex], and only
-     * when there is something to download.
+     * while there is something to download. See [restartQueueOnceReady].
      */
-    private suspend fun onAppOpened() {
-        if (downloadsPaused || downloadItemDao.getDownloadable().isEmpty()) return
-        val ready = serverReadyForQueue(
-            signedIn = signedIn(),
-            probeServer = { connectivityMonitor.checkServerReachable() },
-            loginAccepted = { apiService.validateTokenDetailed() == TokenValidationResult.VALID },
-        )
-        if (!ready) return
+    private suspend fun onAppOpened() = restartQueueOnceReady(
+        hasWork = { !downloadsPaused && downloadItemDao.getDownloadable().isNotEmpty() },
+        readiness = {
+            serverReadyForQueue(
+                signedIn = signedIn(),
+                probeServer = { connectivityMonitor.checkServerReachable() },
+                checkLogin = { apiService.validateTokenDetailed() },
+            )
+        },
+    ) {
         finishInOwnerScope(scope) {
             rowMutex.withLock {
                 val downloadable = filterToSlotWinner(downloadItemDao.getDownloadable().map { it.toDomain() })

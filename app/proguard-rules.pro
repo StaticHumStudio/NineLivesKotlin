@@ -76,6 +76,11 @@
 # never left "Queued" in any release build from 2.0.1 onward (issue #64). Debug
 # builds do not minify, so this was invisible until R8's own usage.txt was read.
 #
+# Since 2.10 those consumer rules stopped keeping the classes too (they are
+# `-keepnames` now), so R8 may drop a merger or worker it sees no use of. Work
+# saved on the device still names its class, so the subclass rules below use
+# `-keep` and hold on to class and constructor both.
+#
 # The `verifyWorkManagerKeepRules*` tasks in app/build.gradle.kts fail the build
 # if these rules ever stop taking. Do not delete one without the other.
 #
@@ -89,13 +94,13 @@
 -keepclassmembers class androidx.work.InputMerger {
     public <init>();
 }
--keepclassmembers class * extends androidx.work.InputMerger {
+-keep class * extends androidx.work.InputMerger {
     public <init>();
 }
 -keepclassmembers class androidx.work.ListenableWorker {
     public <init>(android.content.Context, androidx.work.WorkerParameters);
 }
--keepclassmembers class * extends androidx.work.ListenableWorker {
+-keep class * extends androidx.work.ListenableWorker {
     public <init>(android.content.Context, androidx.work.WorkerParameters);
 }
 -keep class androidx.work.impl.background.systemjob.SystemJobService

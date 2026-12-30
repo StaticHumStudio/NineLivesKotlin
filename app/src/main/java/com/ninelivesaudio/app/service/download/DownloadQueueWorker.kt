@@ -17,6 +17,8 @@ import dagger.hilt.InstallIn
 import dagger.hilt.android.EntryPointAccessors
 import dagger.hilt.components.SingletonComponent
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 /**
@@ -61,6 +63,15 @@ class DownloadQueueWorker(
     override suspend fun doWork(): Result = try {
         deps.downloadManager().onDrainStarted(unmetered)
         drain()
+    } catch (lost: ForegroundLostException) {
+        // A stop that is already under way (pause, cancel) wins over this.
+        currentCoroutineContext().ensureActive()
+        android.util.Log.w(TAG, "no foreground service, queue waits for the next app open", lost)
+        DownloadNotifications.clearActive(applicationContext)
+        deps.downloadManager().onForegroundLost()
+        // Not a failure: every row is as it was, and nothing here can retry
+        // until the user opens the app.
+        Result.success()
     } finally {
         // Cleared on EVERY exit path, including cancellation. Pauses and the
         // entitlement drop wait on this to know the engine has stopped. Even
@@ -130,7 +141,11 @@ class DownloadQueueWorker(
             // Promote to / keep the foreground service. The first call starts the
             // FGS for the whole batch; later calls just update the notification, so
             // there is never a second foreground-service start mid-queue.
-            setForeground(foregroundInfo(item.title, item.downloadedBytes, item.totalBytes))
+            // Android can refuse it (see DownloadForeground.kt), which ends the drain.
+            promoteOrStop(
+                promote = { setForeground(foregroundInfo(item.title, item.downloadedBytes, item.totalBytes)) },
+                isForeground = { workReachedForeground(applicationContext) },
+            )
 
             // Stream on IO (blocking network reads + file writes). The UI overlay
             // updates every tick, but the FGS notification only refreshes when the
@@ -153,7 +168,9 @@ class DownloadQueueWorker(
                         }
                         if (percent != lastNotifiedPercent) {
                             lastNotifiedPercent = percent
-                            setForeground(foregroundInfo(item.title, downloaded, total))
+                            // Runs inside the engine's retry block, so a plain
+                            // exception here would fail a healthy book.
+                            promoteOrStop(promote = { setForeground(foregroundInfo(item.title, downloaded, total)) })
                         }
                     }
                 }

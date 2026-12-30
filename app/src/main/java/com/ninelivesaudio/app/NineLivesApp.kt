@@ -21,6 +21,7 @@ import com.ninelivesaudio.app.service.SyncManager
 import com.ninelivesaudio.app.service.repairedLibrarySelections
 import com.ninelivesaudio.app.service.keepingLatestPlaybackSpeed
 import dagger.hilt.android.HiltAndroidApp
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -88,6 +89,9 @@ class NineLivesApp : Application(), ImageLoaderFactory {
     val widgetRefresher: WidgetRefresher get() = widgetRefresherLazy.get()
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
+    /** Completes once settings are loaded and stranded download claims are gone. */
+    private val downloadsReady = CompletableDeferred<Unit>()
 
     override fun attachBaseContext(base: Context) {
         super.attachBaseContext(base)
@@ -165,6 +169,11 @@ class NineLivesApp : Application(), ImageLoaderFactory {
                     // which the sync's entry check then reads.
                     connectivityMonitor.setAppForeground(true)
                     syncManager.setAppForeground(true)
+                    // Downloads Android stopped in the background pick up again.
+                    appScope.launch {
+                        downloadsReady.await()
+                        downloadManager.onAppOpened()
+                    }
                 }
                 override fun onStop(owner: LifecycleOwner) {
                     syncManager.setAppForeground(false)
@@ -192,6 +201,7 @@ class NineLivesApp : Application(), ImageLoaderFactory {
             downloadManager.restorePausedNotificationIfNeeded()
 
             settingsManager.loadSettings()
+            downloadsReady.complete(Unit)
             // Older builds healed Local mode by copying selectedLocalLibraryId
             // into selectedLibraryId. That destroyed the independent server
             // selection on existing installs. Repair only values that still

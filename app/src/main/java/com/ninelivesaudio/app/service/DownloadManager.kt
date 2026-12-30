@@ -10,8 +10,10 @@ import com.ninelivesaudio.app.data.local.dao.DownloadItemDao
 import com.ninelivesaudio.app.domain.model.AudioBook
 import com.ninelivesaudio.app.domain.model.DownloadItem
 import com.ninelivesaudio.app.domain.model.DownloadStatus
+import com.ninelivesaudio.app.service.download.AppOpenAction
 import com.ninelivesaudio.app.service.download.CancelCleanupDecision
 import com.ninelivesaudio.app.service.download.DOWNLOAD_WORK_NAME
+import com.ninelivesaudio.app.service.download.appOpenAction
 import com.ninelivesaudio.app.service.download.cancelMayTouchFiles
 import com.ninelivesaudio.app.service.download.DownloadEngine
 import com.ninelivesaudio.app.service.download.DownloadOwnership
@@ -160,15 +162,59 @@ class DownloadManager @Inject constructor(
     @Volatile
     private var drainUnmetered = false
 
+    /** Whether the user opened the app while the running drain was going. See [onForegroundLost]. */
+    @Volatile
+    private var appOpenedDuringDrain = false
+
     /** Called by [DownloadQueueWorker] on entry to doWork(). */
     fun onDrainStarted(unmetered: Boolean) {
         drainUnmetered = unmetered
+        appOpenedDuringDrain = false
         drainRunning = true
     }
 
     /** Called by [DownloadQueueWorker] from a finally, on every exit path. */
     fun onDrainStopped() {
         drainRunning = false
+    }
+
+    /**
+     * The user opened the app, so start the queue again if there is something
+     * to download and nothing running it. This is what brings the queue back
+     * after Android refused the drain its foreground service. Respects a paused
+     * queue, and the drain follows the usual Wi-Fi only and free slot rules.
+     *
+     * Call only once settings are loaded and stranded claims are cleaned up.
+     */
+    suspend fun onAppOpened(): Unit = finishInOwnerScope(scope) {
+        rowMutex.withLock {
+            val downloadable = filterToSlotWinner(downloadItemDao.getDownloadable().map { it.toDomain() })
+            when (appOpenAction(downloadsPaused, downloadable.isNotEmpty(), drainRunning)) {
+                AppOpenAction.NOTHING -> Unit
+                AppOpenAction.REMEMBER -> appOpenedDuringDrain = true
+                AppOpenAction.START_DRAIN -> enqueueDrainHoldingRowLock(replace = false)
+            }
+        }
+    }
+
+    /**
+     * Called by the drain when it has to end because Android will not let it
+     * run in the foreground. The rows wait for [onAppOpened].
+     *
+     * Under [rowMutex], so an app open lands either after this, and finds no
+     * drain running, or before it, and was remembered. In that case the limit
+     * is already lifted and a new drain goes in behind this one. Only an app
+     * open earns one, so a refusal can never loop.
+     */
+    suspend fun onForegroundLost(): Unit = rowMutex.withLock {
+        drainRunning = false
+        if (!appOpenedDuringDrain || downloadsPaused) return@withLock
+        appOpenedDuringDrain = false
+        workManager.enqueueUniqueWork(
+            DOWNLOAD_WORK_NAME,
+            ExistingWorkPolicy.APPEND_OR_REPLACE,
+            drainRequest(nextDrainWaitsForUnmetered()),
+        )
     }
 
     /** Held across every engine run, cleanup included. See [runEngineExclusively]. */
@@ -945,12 +991,16 @@ class DownloadManager @Inject constructor(
         // notification's Resume, entitlement changes), so all of them get the
         // Wi-Fi only rule. A queued book sent over mobile data lets the drain
         // run on any connection, and that drain takes only such books.
-        val overrides = prunedOverrides()
-        val overrideQueued = overrides.isNotEmpty() &&
-            downloadItemDao.getDownloadable().any { it.id in overrides }
-        val waitForUnmetered = drainWaitsForUnmetered(wifiOnly, overrideQueued)
+        val waitForUnmetered = nextDrainWaitsForUnmetered()
         val policy = drainWorkPolicy(replace, drainRunning)
         android.util.Log.d("DownloadManager", "enqueueDrain policy=$policy unmetered=$waitForUnmetered")
         workManager.enqueueUniqueWork(DOWNLOAD_WORK_NAME, policy, drainRequest(waitForUnmetered))
+    }
+
+    private suspend fun nextDrainWaitsForUnmetered(): Boolean {
+        val overrides = prunedOverrides()
+        val overrideQueued = overrides.isNotEmpty() &&
+            downloadItemDao.getDownloadable().any { it.id in overrides }
+        return drainWaitsForUnmetered(wifiOnly, overrideQueued)
     }
 }

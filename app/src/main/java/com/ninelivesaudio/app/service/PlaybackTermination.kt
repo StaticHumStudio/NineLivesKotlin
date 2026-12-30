@@ -37,6 +37,24 @@ internal fun finishedAtTermination(reason: PlaybackTermination, position: Durati
     reason == PlaybackTermination.COMPLETED ||
         (reason == PlaybackTermination.STOP && positionAtBookEnd(position, duration))
 
+/**
+ * What it means that the player reached its end, or null when there is
+ * nothing to finish. ExoPlayer also reports the end when its playlist is
+ * emptied, or prepared while empty, and no book was completed then. A book
+ * that was still open is cut off the way an error cuts it off: its last known
+ * spot is saved and it is never marked finished. An empty player is normal
+ * for a stopped book and for one that is loading, so those are left alone.
+ */
+internal fun terminationAtPlayerEnd(
+    mediaItemCount: Int,
+    bookLoading: Boolean,
+    retainedBookLive: Boolean,
+): PlaybackTermination? = when {
+    mediaItemCount > 0 -> PlaybackTermination.COMPLETED
+    bookLoading || !retainedBookLive -> null
+    else -> PlaybackTermination.ERROR
+}
+
 // Loading a book finalizes whatever was playing before it. A stop() already ran
 // that finalization, so re-running it here would flush the retained book a second
 // time, under whatever mode is current by then.

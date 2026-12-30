@@ -8,6 +8,7 @@ import android.util.Log
 import androidx.annotation.VisibleForTesting
 import androidx.annotation.OptIn
 import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.LibraryResult
@@ -36,6 +37,36 @@ internal fun shouldReturnPlayerQueueToAuto(
     loadSucceeded: Boolean,
     playerItemCount: Int,
 ): Boolean = loadSucceeded && playerItemCount > 0
+
+/**
+ * What Media3 gets back for a book Android Auto asked for: the player's queue
+ * once [loadBook] put the book there, or a failed future when it could not.
+ * Media3 puts any queue it is given in the player, and an empty one ends the
+ * book that is open. On a failure it leaves the player alone, and a legacy
+ * controller such as Android Auto gets no play after it either.
+ */
+@OptIn(UnstableApi::class)
+internal fun autoLoadResult(
+    scope: CoroutineScope,
+    player: () -> Player?,
+    loadBook: suspend () -> Boolean,
+): ListenableFuture<MediaSession.MediaItemsWithStartPosition> = scope.future {
+    val loadSucceeded = loadBook()
+    val loaded = player()
+    if (loaded == null || !shouldReturnPlayerQueueToAuto(loadSucceeded, loaded.mediaItemCount)) {
+        Log.w("PlaybackService", "autoLoadResult: rejected or empty load, player left as it is")
+        throw IllegalStateException("The requested book did not load")
+    }
+    // currentPosition is relative to the CURRENT media item (track), so the
+    // start index must be the current item index, not 0. For a multi-track
+    // book resumed mid-way, returning index 0 with a track-relative position
+    // hands Auto an inconsistent (index, position) pair.
+    MediaSession.MediaItemsWithStartPosition(
+        (0 until loaded.mediaItemCount).map(loaded::getMediaItemAt),
+        loaded.currentMediaItemIndex,
+        loaded.currentPosition,
+    )
+}
 
 /**
  * Foreground service for audio playback and Android Auto browsing.
@@ -520,37 +551,13 @@ class PlaybackService : MediaLibraryService() {
                 if (bookId != null) {
                     Log.d(TAG, "onSetMediaItems: resolved bookId=$bookId, loading async…")
                     // Load the book asynchronously, then return the player's real media items
-                    return serviceScope.future(Dispatchers.Main) {
-                        val loadSucceeded = try {
-                            val success = playbackManager.loadBookByIdForAuto(bookId)
-                            Log.d(TAG, "onSetMediaItems: loadBookById=$success")
-                            success
+                    return autoLoadResult(serviceScope, playbackManager::getPlayer) {
+                        try {
+                            playbackManager.loadBookByIdForAuto(bookId)
+                                .also { Log.d(TAG, "onSetMediaItems: loadBookById=$it") }
                         } catch (e: Exception) {
                             Log.e(TAG, "onSetMediaItems: failed to load book $bookId", e)
                             false
-                        }
-                        // After loading, the player has the real tracks — return them
-                        // so Android Auto knows what's playing
-                        val player = playbackManager.getPlayer()
-                        val itemCount = player?.mediaItemCount ?: 0
-                        Log.d(TAG, "onSetMediaItems: returning $itemCount items to controller, pos=${player?.currentPosition}")
-                        if (player != null && shouldReturnPlayerQueueToAuto(loadSucceeded, itemCount)) {
-                            val items = (0 until itemCount).map {
-                                player.getMediaItemAt(it)
-                            }
-                            // currentPosition is relative to the CURRENT media item
-                            // (track), so the start index must be the current item
-                            // index, not 0. For a multi-track book resumed mid-way,
-                            // returning index 0 with a track-relative position hands
-                            // Auto an inconsistent (index, position) pair.
-                            MediaSession.MediaItemsWithStartPosition(
-                                items, player.currentMediaItemIndex, player.currentPosition
-                            )
-                        } else {
-                            Log.w(TAG, "onSetMediaItems: rejected or empty load, returning no playable items")
-                            MediaSession.MediaItemsWithStartPosition(
-                                emptyList(), 0, 0L
-                            )
                         }
                     }
                 } else {

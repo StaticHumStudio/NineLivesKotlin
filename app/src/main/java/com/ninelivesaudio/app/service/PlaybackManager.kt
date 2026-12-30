@@ -3551,7 +3551,11 @@ class PlaybackManager @Inject constructor(
                         playWhenReady = exoPlayer?.playWhenReady == true,
                     )
                 }
-                Player.STATE_ENDED -> finishPlayback(PlaybackTermination.COMPLETED)
+                Player.STATE_ENDED -> terminationAtPlayerEnd(
+                    mediaItemCount = exoPlayer?.mediaItemCount ?: 0,
+                    bookLoading = stagedLoad.book.value != null,
+                    retainedBookLive = shouldFinalizeRetainedBook(_currentBook.value != null, retainedBookFinalized),
+                )?.let { finishPlayback(it) }
             }
         }
 

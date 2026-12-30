@@ -7,6 +7,8 @@ import com.ninelivesaudio.app.data.local.converter.toDomain
 import com.ninelivesaudio.app.data.local.converter.toEntity
 import com.ninelivesaudio.app.data.local.dao.AudioBookDao
 import com.ninelivesaudio.app.data.local.dao.DownloadItemDao
+import com.ninelivesaudio.app.data.remote.ApiService
+import com.ninelivesaudio.app.data.remote.TokenValidationResult
 import com.ninelivesaudio.app.domain.model.AudioBook
 import com.ninelivesaudio.app.domain.model.DownloadItem
 import com.ninelivesaudio.app.domain.model.DownloadStatus
@@ -15,6 +17,10 @@ import com.ninelivesaudio.app.service.download.CancelCleanupDecision
 import com.ninelivesaudio.app.service.download.DOWNLOAD_WORK_NAME
 import com.ninelivesaudio.app.service.download.appOpenAction
 import com.ninelivesaudio.app.service.download.cancelMayTouchFiles
+import com.ninelivesaudio.app.service.download.DrainRun
+import com.ninelivesaudio.app.service.download.RunningDrain
+import com.ninelivesaudio.app.service.download.restartQueueWhenServerIsReady
+import com.ninelivesaudio.app.service.download.serverReadyForQueue
 import com.ninelivesaudio.app.service.download.DownloadEngine
 import com.ninelivesaudio.app.service.download.DownloadOwnership
 import com.ninelivesaudio.app.service.download.FolderReads
@@ -48,6 +54,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.guava.await
@@ -78,6 +85,7 @@ class DownloadManager @Inject constructor(
     private val slotStore: DownloadSlotStore,
     private val settingsManager: SettingsManager,
     private val connectivityMonitor: ConnectivityMonitor,
+    private val apiService: ApiService,
 ) {
     /**
      * Guards check-and-claim on the free tier's single offline slot.
@@ -152,8 +160,8 @@ class DownloadManager @Inject constructor(
      * After process death this is false in a fresh process, which is correct:
      * no worker is running here.
      */
-    @Volatile
-    private var drainRunning = false
+    private val runningDrain = RunningDrain()
+    private val drainRunning: Boolean get() = runningDrain.isRunning
 
     /**
      * Whether the running drain was enqueued to wait for Wi-Fi. Only
@@ -167,32 +175,57 @@ class DownloadManager @Inject constructor(
     private var appOpenedDuringDrain = false
 
     /** Called by [DownloadQueueWorker] on entry to doWork(). */
-    fun onDrainStarted(unmetered: Boolean) {
+    internal fun onDrainStarted(run: DrainRun, unmetered: Boolean) {
         drainUnmetered = unmetered
         appOpenedDuringDrain = false
-        drainRunning = true
+        runningDrain.start(run)
     }
 
-    /** Called by [DownloadQueueWorker] from a finally, on every exit path. */
-    fun onDrainStopped() {
-        drainRunning = false
+    /** Called by [DownloadQueueWorker] from a finally, on every exit path. See [RunningDrain]. */
+    internal fun onDrainStopped(run: DrainRun) {
+        runningDrain.stop(run)
     }
 
     /**
-     * The user opened the app, so start the queue again if there is something
-     * to download and nothing running it. This is what brings the queue back
-     * after Android refused the drain its foreground service. Respects a paused
-     * queue, and the drain follows the usual Wi-Fi only and free slot rules.
+     * Restart the queue on every app open, once the server answers and there
+     * is a login. Runs until cancelled. See [restartQueueWhenServerIsReady].
      *
-     * Call only once settings are loaded and stranded claims are cleaned up.
+     * Start it only once settings are loaded and stranded claims are cleaned up.
      */
-    suspend fun onAppOpened(): Unit = finishInOwnerScope(scope) {
-        rowMutex.withLock {
-            val downloadable = filterToSlotWinner(downloadItemDao.getDownloadable().map { it.toDomain() })
-            when (appOpenAction(downloadsPaused, downloadable.isNotEmpty(), drainRunning)) {
-                AppOpenAction.NOTHING -> Unit
-                AppOpenAction.REMEMBER -> appOpenedDuringDrain = true
-                AppOpenAction.START_DRAIN -> enqueueDrainHoldingRowLock(replace = false)
+    suspend fun restartQueueOnAppOpen() = restartQueueWhenServerIsReady(
+        appInForeground = connectivityMonitor.isAppInForeground,
+        serverReachable = connectivityMonitor.isServerReachable,
+        signedIn = combine(settingsManager.hasAuthToken, settingsManager.storageUnavailable) { _, _ -> signedIn() },
+        restart = ::onAppOpened,
+    )
+
+    private fun signedIn(): Boolean =
+        settingsManager.hasAuthToken.value && !settingsManager.storageUnavailable.value
+
+    /**
+     * The user has the app open, so start the queue again if there is
+     * something to download and nothing running it. This is what brings the
+     * queue back after Android refused the drain its foreground service.
+     * Respects a paused queue, and the drain follows the usual Wi-Fi only and
+     * free slot rules. The server is asked first, outside [rowMutex], and only
+     * when there is something to download.
+     */
+    private suspend fun onAppOpened() {
+        if (downloadsPaused || downloadItemDao.getDownloadable().isEmpty()) return
+        val ready = serverReadyForQueue(
+            signedIn = signedIn(),
+            probeServer = { connectivityMonitor.checkServerReachable() },
+            loginAccepted = { apiService.validateTokenDetailed() == TokenValidationResult.VALID },
+        )
+        if (!ready) return
+        finishInOwnerScope(scope) {
+            rowMutex.withLock {
+                val downloadable = filterToSlotWinner(downloadItemDao.getDownloadable().map { it.toDomain() })
+                when (appOpenAction(downloadsPaused, downloadable.isNotEmpty(), drainRunning)) {
+                    AppOpenAction.NOTHING -> Unit
+                    AppOpenAction.REMEMBER -> appOpenedDuringDrain = true
+                    AppOpenAction.START_DRAIN -> enqueueDrainHoldingRowLock(replace = false)
+                }
             }
         }
     }
@@ -206,8 +239,9 @@ class DownloadManager @Inject constructor(
      * is already lifted and a new drain goes in behind this one. Only an app
      * open earns one, so a refusal can never loop.
      */
-    suspend fun onForegroundLost(): Unit = rowMutex.withLock {
-        drainRunning = false
+    internal suspend fun onForegroundLost(run: DrainRun): Unit = rowMutex.withLock {
+        // Replaced already: the drain that took over has the queue.
+        if (!runningDrain.stop(run)) return@withLock
         if (!appOpenedDuringDrain || downloadsPaused) return@withLock
         appOpenedDuringDrain = false
         workManager.enqueueUniqueWork(
@@ -293,7 +327,7 @@ class DownloadManager @Inject constructor(
      * decision and the drain exiting: once this returns false the drain counts
      * as stopped, and an override replaces it rather than joining it.
      */
-    suspend fun finishDrainOrContinue(drainUnmetered: Boolean): Boolean = rowMutex.withLock {
+    internal suspend fun finishDrainOrContinue(run: DrainRun, drainUnmetered: Boolean): Boolean = rowMutex.withLock {
         if (downloadsPaused) return@withLock false
         val left = filterToSlotWinner(downloadItemDao.getDownloadable().map { it.toDomain() })
         if (left.isEmpty()) return@withLock false
@@ -301,7 +335,7 @@ class DownloadManager @Inject constructor(
 
         // The engine is off for good in this drain, so it can stop counting
         // as running before doWork() actually returns.
-        drainRunning = false
+        runningDrain.stop(run)
         android.util.Log.d("DownloadManager", "drain idle: ${left.size} waiting for Wi-Fi")
         workManager.enqueueUniqueWork(
             DOWNLOAD_WORK_NAME,

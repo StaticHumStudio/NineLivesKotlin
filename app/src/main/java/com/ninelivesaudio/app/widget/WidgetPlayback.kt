@@ -233,6 +233,13 @@ internal suspend fun awaitThen(gate: Deferred<Unit>, timeout: Duration, block: s
     block()
 }
 
+/** Waits for [gate] for at most [timeout]. True when it was still open on arrival and then completed. */
+internal suspend fun waitedFor(gate: Deferred<Unit>, timeout: Duration): Boolean {
+    if (gate.isCompleted) return false
+    awaitThen(gate, timeout) {}
+    return gate.isCompleted
+}
+
 /**
  * Play from a widget. Goes through [PlaybackManager.play], [PlaybackManager.pause]
  * and [PlaybackManager.loadAudioBook], the path the mini player and Book
@@ -333,24 +340,27 @@ class WidgetPlayback @Inject constructor(
         withContext(Dispatchers.IO) { audioBookRepository.getById(bookId) }
             ?.takeIf { it.isInActiveLibrary(settingsManager.currentSettings) }
 
-    private suspend fun playFromBinderOwned(bookId: String, act: CompletableDeferred<Unit>): WidgetPlayPlan = decideBinderTap(
-        isUnlocked = { effectiveSettings.isUnlockedNow },
-        awaitReady = { playbackManager.awaitStartupRestore() },
-    ) {
-        // A tap from a widget not yet redrawn after a mode or account switch
-        // carries a book from the old library. It never plays or opens.
-        val book = activeBook(bookId) ?: return@decideBinderTap WidgetPlayPlan.IGNORE.also { act.complete(Unit) }
-        val plan = binderPlayPlan(
-            isUnlocked = true,
-            bookId = bookId,
-            currentBookId = playbackManager.currentBook.value?.id,
-            state = playbackManager.playbackState.value,
-            bookLoading = playbackManager.loadingBook.value != null,
-            playable = isPlayable(book),
-        )
-        launchAct(plan, book, act)
-        plan
-    }.also { if (it == WidgetPlayPlan.OPEN_UNLOCK) act.complete(Unit) }
+    private suspend fun playFromBinderOwned(bookId: String, act: CompletableDeferred<Unit>): WidgetPlayPlan {
+        var waitedForRestore = false
+        return decideBinderTap(
+            isUnlocked = { effectiveSettings.isUnlockedNow },
+            awaitReady = { waitedForRestore = playbackManager.awaitStartupRestore() },
+        ) {
+            // A tap from a widget not yet redrawn after a mode or account switch
+            // carries a book from the old library. It never plays or opens.
+            val book = activeBook(bookId) ?: return@decideBinderTap WidgetPlayPlan.IGNORE.also { act.complete(Unit) }
+            val plan = binderPlayPlan(
+                isUnlocked = true,
+                bookId = bookId,
+                currentBookId = playbackManager.currentBook.value?.id,
+                state = playbackManager.playbackState.value,
+                bookLoading = playbackManager.loadingBook.value != null,
+                playable = isPlayable(book),
+            )
+            launchAct(plan, book, act, waitedForRestore)
+            plan
+        }.also { if (it == WidgetPlayPlan.OPEN_UNLOCK) act.complete(Unit) }
+    }
 
     private suspend fun openFromBinderOwned(bookId: String): WidgetPlayPlan = decideBinderTap(
         isUnlocked = { effectiveSettings.isUnlockedNow },
@@ -361,40 +371,49 @@ class WidgetPlayback @Inject constructor(
         binderOpenPlan(isUnlocked = true, inActiveLibrary = activeBook(bookId) != null)
     }
 
-    private suspend fun toggleOwned(shownBookId: String, act: CompletableDeferred<Unit>): WidgetPlayPlan = decideBinderTap(
-        isUnlocked = { effectiveSettings.isUnlockedNow },
-        awaitReady = { playbackManager.awaitStartupRestore() },
-    ) {
-        // A tap from a widget not yet redrawn after a mode or account switch
-        // carries a book from the old library. It never plays or opens.
-        val shown = activeBook(shownBookId)
-        val plan = togglePlanLazy(
-            isUnlocked = true,
-            currentBookId = playbackManager.currentBook.value?.id,
-            state = playbackManager.playbackState.value,
-            bookLoading = playbackManager.loadingBook.value != null,
-            shownBookId = shown?.id,
-            shownInActiveLibrary = shown != null,
-            shownPlayable = { shown != null && isPlayable(shown) },
-        )
-        launchAct(plan, shown, act)
-        plan
-    }.also { if (it == WidgetPlayPlan.OPEN_UNLOCK) act.complete(Unit) }
+    private suspend fun toggleOwned(shownBookId: String, act: CompletableDeferred<Unit>): WidgetPlayPlan {
+        var waitedForRestore = false
+        return decideBinderTap(
+            isUnlocked = { effectiveSettings.isUnlockedNow },
+            awaitReady = { waitedForRestore = playbackManager.awaitStartupRestore() },
+        ) {
+            // A tap from a widget not yet redrawn after a mode or account switch
+            // carries a book from the old library. It never plays or opens.
+            val shown = activeBook(shownBookId)
+            val plan = togglePlanLazy(
+                isUnlocked = true,
+                currentBookId = playbackManager.currentBook.value?.id,
+                state = playbackManager.playbackState.value,
+                bookLoading = playbackManager.loadingBook.value != null,
+                shownBookId = shown?.id,
+                shownInActiveLibrary = shown != null,
+                shownPlayable = { shown != null && isPlayable(shown) },
+            )
+            launchAct(plan, shown, act, waitedForRestore)
+            plan
+        }.also { if (it == WidgetPlayPlan.OPEN_UNLOCK) act.complete(Unit) }
+    }
 
-    private fun launchAct(plan: WidgetPlayPlan, book: AudioBook?, done: CompletableDeferred<Unit>? = null) {
+    private fun launchAct(
+        plan: WidgetPlayPlan,
+        book: AudioBook?,
+        done: CompletableDeferred<Unit>,
+        waitedForRestore: Boolean,
+    ) {
         Log.d(TAG, "plan $plan for ${book?.id}")
         scope.launch {
             try {
-                act(plan, book)
+                act(plan, book, waitedForRestore)
             } finally {
-                done?.complete(Unit)
+                done.complete(Unit)
             }
         }
     }
 
-    private suspend fun act(plan: WidgetPlayPlan, book: AudioBook?) {
+    private suspend fun act(plan: WidgetPlayPlan, book: AudioBook?, waitedForRestore: Boolean) {
         when (plan) {
             WidgetPlayPlan.RESUME_CURRENT -> {
+                if (playbackManager.holdFinishFoundByRestore(waitedForRestore)) return
                 playbackManager.play()
                 awaitResumeSettled(
                     busy = combine(playbackManager.loadingBook, playbackManager.playbackState) { book, state ->

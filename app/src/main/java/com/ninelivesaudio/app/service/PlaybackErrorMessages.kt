@@ -5,9 +5,13 @@ import kotlinx.coroutines.CancellationException
 
 const val GENERIC_PLAYBACK_ERROR = "That book would not play. Try again."
 
-/** The text to show for a playback event, or null when the event is not a failure. */
+/** Shown when Play finds the book finished on another device and does not start it. */
+const val FINISHED_ELSEWHERE_MESSAGE = "You finished this book on another device. Press Play to start it over."
+
+/** The text to show for a playback event, or null when there is nothing to say. */
 fun PlaybackEvent.userMessage(): String? = when (this) {
     is PlaybackEvent.Error -> message.trim().ifEmpty { GENERIC_PLAYBACK_ERROR }
+    PlaybackEvent.FinishedElsewhere -> FINISHED_ELSEWHERE_MESSAGE
     else -> null
 }
 

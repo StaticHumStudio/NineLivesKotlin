@@ -75,6 +75,7 @@ class ConnectivityMonitor @Inject constructor(
     // Set from the process lifecycle (NineLivesApp). The periodic ping only
     // runs while this is true.
     private val appInForeground = MutableStateFlow(false)
+    val isAppInForeground: StateFlow<Boolean> = appInForeground.asStateFlow()
 
     // Emitted when the app returns from a meaningful background period
     private val _appResumedFromBackground = MutableSharedFlow<Unit>(extraBufferCapacity = 1)

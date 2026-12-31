@@ -212,6 +212,9 @@ class NineLivesApp : Application(), ImageLoaderFactory {
             // serverUrl + token are now loaded, so it is safe to probe the
             // server and start syncing.
             connectivityMonitor.startMonitoring()
+            // Downloads Android stopped in the background pick up again when
+            // the app is open and the server answers.
+            appScope.launch { downloadManager.restartQueueOnAppOpen() }
             playbackManager.restoreCurrentItem()
             syncManager.start()
             // Widgets redraw on the app's own events from here on. Skipped

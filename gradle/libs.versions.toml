@@ -29,7 +29,7 @@ junitVersion = "1.2.1"
 espressoCore = "3.6.1"
 ksp = "2.2.10-2.0.2"
 coroutines = "1.10.2"
-work = "2.9.1"
+work = "2.10.5"
 glance = "1.1.1"
 # Play Billing. Floor is 8.0 for any update submitted after 2026-08-31, so
 # integrate on current and skip the migration entirely.

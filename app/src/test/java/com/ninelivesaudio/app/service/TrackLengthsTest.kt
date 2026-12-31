@@ -1,5 +1,10 @@
 package com.ninelivesaudio.app.service
 
+import com.ninelivesaudio.app.domain.model.AudioBook
+import com.ninelivesaudio.app.domain.model.Chapter
+import com.ninelivesaudio.app.service.local.ScannedLocalBook
+import com.ninelivesaudio.app.service.local.ScannedTrack
+import com.ninelivesaudio.app.service.local.toAudioBook
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -88,5 +93,56 @@ class TrackLengthsTest {
         assertNull(lengthFromPlayer(200.seconds, mediaItemCount = 1, playerLengthMs = 300_000))
         assertNull(lengthFromPlayer(Duration.ZERO, mediaItemCount = 2, playerLengthMs = 300_000))
         assertNull(lengthFromPlayer(Duration.ZERO, mediaItemCount = 1, playerLengthMs = androidx.media3.common.C.TIME_UNSET))
+    }
+
+    /** A folder book as the scanner stores it, one chapter per file. Zero is a length it could not read. */
+    private fun scanned(vararg seconds: Int): AudioBook = ScannedLocalBook(
+        id = "local",
+        title = "Local",
+        author = "A",
+        tracks = seconds.mapIndexed { i, length ->
+            ScannedTrack(id = "t$i", uri = "content://t$i", filename = "0${i + 1}.mp3", index = i, duration = length.seconds)
+        },
+        duration = seconds.sum().seconds,
+    ).toAudioBook("lib")
+
+    private fun List<Chapter>?.spans() = this?.map { it.start to it.end }
+
+    @Test
+    fun `a folder book's chapters follow its files once a missing length is found`() {
+        val book = scanned(300, 0, 100)
+        assertEquals(listOf(0.0 to 300.0, 300.0 to 300.0, 300.0 to 400.0), book.chapters.spans())
+
+        val rebuilt = scannedChaptersWithLengths(book, book.chapters, listOf(300.0, 500.0, 600.0))
+        assertEquals(listOf(0.0 to 300.0, 300.0 to 500.0, 500.0 to 600.0), rebuilt.spans())
+        assertEquals(listOf("01", "02", "03"), rebuilt!!.map { it.title })
+        // Next stops at each file, and the last one still has nowhere to go.
+        assertEquals(listOf(1, 2, -1), listOf(10, 310, 510).map { nextChapterTarget(rebuilt, it.seconds, 600.seconds) })
+    }
+
+    @Test
+    fun `a single folder file's empty chapter takes the length that was found`() {
+        val book = scanned(0)
+        assertEquals(listOf(0.0 to 0.0), book.chapters.spans())
+        val rebuilt = scannedChaptersWithLengths(book, book.chapters, listOf(1200.0))
+        assertEquals(listOf(0.0 to 1200.0), rebuilt.spans())
+        assertEquals(-1, nextChapterTarget(rebuilt!!, 400.seconds, 1200.seconds))
+    }
+
+    @Test
+    fun `only the scanner's own chapters are rebuilt`() {
+        val ends = listOf(300.0, 500.0, 600.0)
+        val book = scanned(300, 0, 100)
+        // Server chapters are the server's, an empty one included.
+        assertNull(scannedChaptersWithLengths(book.copy(isLocal = false), book.chapters, ends))
+        // Chapters that are not one per file came from somewhere else, even when the count matches.
+        val own = listOf(Chapter(0, 0.0, 50.0, "A"), Chapter(1, 50.0, 350.0, "B"), Chapter(2, 350.0, 600.0, "C"))
+        assertNull(scannedChaptersWithLengths(book, own, ends))
+        assertNull(scannedChaptersWithLengths(book, own.take(2), ends))
+        assertNull(scannedChaptersWithLengths(book, emptyList(), ends))
+        // Nothing was missing, or nothing was found.
+        val known = scanned(300, 200, 100)
+        assertNull(scannedChaptersWithLengths(known, known.chapters, ends))
+        assertNull(scannedChaptersWithLengths(scanned(0), scanned(0).chapters, emptyList()))
     }
 }

@@ -48,6 +48,13 @@ internal class StagedLoad {
         true
     }
 
+    /** Replaces [request]'s chapters, once its files' missing lengths are found. */
+    fun replaceChapters(request: Long, found: List<Chapter>): Boolean = synchronized(lock) {
+        if (this.request != request) return false
+        chapters = found
+        true
+    }
+
     /** Replaces the staged book, only while [request] is the staged one. */
     fun update(request: Long, book: AudioBook): Boolean = synchronized(lock) {
         if (this.request != request) return false

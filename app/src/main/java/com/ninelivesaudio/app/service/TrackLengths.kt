@@ -1,8 +1,12 @@
 package com.ninelivesaudio.app.service
 
+import com.ninelivesaudio.app.domain.model.AudioBook
+import com.ninelivesaudio.app.domain.model.Chapter
+import kotlin.math.abs
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.DurationUnit
 
 /**
  * Where each file of a book ends, in seconds from the start of the book. Empty
@@ -61,3 +65,30 @@ internal fun bookLengthWithTracks(bookLength: Duration, tracks: TrackLengths): D
  */
 internal fun lengthFromPlayer(bookLength: Duration, mediaItemCount: Int, playerLengthMs: Long): Duration? =
     if (bookLength <= Duration.ZERO && mediaItemCount == 1 && playerLengthMs > 0L) playerLengthMs.milliseconds else null
+
+/** Two times this close are the same one, give or take how the database stores them. */
+private const val SAME_TIME_SECONDS = 0.01
+
+/**
+ * [chapters] moved to where the files really end, or null to leave them. A
+ * folder scan makes one chapter per file, so a file it could not measure left
+ * an empty chapter and put every later one too early. Only chapters that still
+ * match the scan's lengths are moved. Server chapters never are.
+ */
+internal fun scannedChaptersWithLengths(
+    book: AudioBook,
+    chapters: List<Chapter>,
+    endsSeconds: List<Double>,
+): List<Chapter>? {
+    val scanned = book.audioFiles.sortedBy { it.index }.map { it.duration.toDouble(DurationUnit.SECONDS) }
+    if (!book.isLocal || scanned.none { it <= 0.0 }) return null
+    if (chapters.size != scanned.size || endsSeconds.size != scanned.size) return null
+    val scannedSpans = (listOf(0.0) + trackEnds(scanned)).zipWithNext()
+    val onePerFile = chapters.zip(scannedSpans).all { (chapter, span) ->
+        abs(chapter.start - span.first) < SAME_TIME_SECONDS && abs(chapter.end - span.second) < SAME_TIME_SECONDS
+    }
+    if (!onePerFile) return null
+    return chapters.zip((listOf(0.0) + endsSeconds).zipWithNext()) { chapter, (start, end) ->
+        chapter.copy(start = start, end = end)
+    }
+}

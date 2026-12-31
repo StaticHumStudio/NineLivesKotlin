@@ -2061,6 +2061,15 @@ class PlaybackManager @Inject constructor(
                 effectiveBook = effectiveBook.copy(duration = measuredLength)
                 stagedLoad.update(loadRequest, effectiveBook)
             }
+            if (trackLengths.recovered) {
+                val moved = stagedLoad.chapters(loadRequest)
+                    ?.let { scannedChaptersWithLengths(effectiveBook, it, trackLengths.endsSeconds) }
+                if (moved != null) {
+                    effectiveBook = effectiveBook.copy(chapters = moved)
+                    stagedLoad.update(loadRequest, effectiveBook)
+                    stagedLoad.replaceChapters(loadRequest, moved)
+                }
+            }
 
             // Claim sync ownership before resolving or saving position. This
             // keeps a concurrent server import from replacing the new
@@ -3462,6 +3471,17 @@ class PlaybackManager @Inject constructor(
         val length = lengthFromPlayer(_duration.value, player.mediaItemCount, player.duration) ?: return
         trackDurations = listOf(length.inSeconds())
         _duration.value = length
+
+        // A folder book's one chapter was as empty as its length.
+        val book = _currentBook.value ?: return
+        val moved = scannedChaptersWithLengths(book, cachedChapters, trackDurations) ?: return
+        cachedChapters = moved
+        _chapters.value = moved
+        _currentChapter.value = moved.single()
+        _currentChapterIndex.value = 0
+        chapterPlayer?.chapters = moved
+        chapterPlayer?.currentChapter = moved.single()
+        chapterPlayer?.currentChapterIndex = 0
     }
 
     private fun calculateTotalDuration(book: AudioBook): Duration {
@@ -3485,6 +3505,10 @@ class PlaybackManager @Inject constructor(
             }
         }
 
+        // The media session reads the length on this same event, right after
+        // this listener, so the notification and Android Auto get it too.
+        override fun onTimelineChanged(timeline: Timeline, reason: Int) = fillUnknownLengthFromPlayer()
+
         override fun onPlaybackStateChanged(playbackState: Int) {
             val stateName = when (playbackState) {
                 Player.STATE_IDLE -> "IDLE"
@@ -3502,7 +3526,6 @@ class PlaybackManager @Inject constructor(
                     )
                 }
                 Player.STATE_READY -> {
-                    fillUnknownLengthFromPlayer()
                     playbackIntentOwner.update(
                         playerReady = true,
                         playWhenReady = exoPlayer?.playWhenReady == true,

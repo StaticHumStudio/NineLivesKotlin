@@ -219,6 +219,16 @@ class PlaybackLoadStagingTest {
     }
 
     @Test
+    fun `only the staged load can replace its chapters`() {
+        val s = StagedLoad()
+        s.stage(2, b.copy(chapters = bChapters))
+        assertFalse(s.replaceChapters(1, aChapters))
+        assertEquals(listOf("B one", "B two"), s.chapters(2)!!.map { it.title })
+        assertTrue(s.replaceChapters(2, aChapters))
+        assertEquals(aChapters, s.chapters(2))
+    }
+
+    @Test
     fun `B's chapters switch in the same step that makes B current`() {
         val s = StagedLoad()
         var cache = aChapters

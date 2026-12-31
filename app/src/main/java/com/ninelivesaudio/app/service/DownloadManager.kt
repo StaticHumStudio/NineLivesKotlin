@@ -468,8 +468,11 @@ class DownloadManager @Inject constructor(
          *
          * A refusal the user must be TOLD about. Silently declining is worse
          * than not offering the button at all.
+         *
+         * [onlyPausedInTheWay] is true when nothing is downloaded or moving and
+         * a paused download is all that holds the slot.
          */
-        data class BlockedByFreeSlot(val heldBy: String?) : QueueResult
+        data class BlockedByFreeSlot(val heldBy: String?, val onlyPausedInTheWay: Boolean = false) : QueueResult
 
         data class Failed(val item: DownloadItem) : QueueResult
 
@@ -599,7 +602,10 @@ class DownloadManager @Inject constructor(
                         // Failed promotion undoes its own claim rather than leaving an
                         // orphan occupying the slot forever.
                         undoClaim(downloadId, previous)
-                        return@withLock QueueResult.BlockedByFreeSlot(slotStore.persistedWinner)
+                        return@withLock QueueResult.BlockedByFreeSlot(
+                            heldBy = slotStore.persistedWinner,
+                            onlyPausedInTheWay = slotStore.onlyPausedInTheWay(audioBook.id),
+                        )
                     }
                     downloadItemDao.upsert(downloadItem.toEntity())
                     null
@@ -659,7 +665,12 @@ class DownloadManager @Inject constructor(
                 val downloadId = tap.previous?.id ?: UUID.randomUUID().toString()
                 slotMutex.withLock {
                     if (!slotStore.canClaim(audioBook.id)) {
-                        return OpenedRow.Settled(QueueResult.BlockedByFreeSlot(slotStore.currentWinner()))
+                        return OpenedRow.Settled(
+                            QueueResult.BlockedByFreeSlot(
+                                heldBy = slotStore.currentWinner(),
+                                onlyPausedInTheWay = slotStore.onlyPausedInTheWay(audioBook.id),
+                            ),
+                        )
                     }
                     downloadItemDao.upsert(
                         DownloadItem(

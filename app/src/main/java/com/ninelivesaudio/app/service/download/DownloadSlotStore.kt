@@ -128,7 +128,11 @@ class DownloadSlotStore @Inject constructor(
      * ended can leave several, and there is nothing downloaded to delete.
      */
     suspend fun canResume(audioBookId: String): Boolean =
-        canClaim(audioBookId) || DownloadSlotResolver.onlyPausedRivals(audioBookId, buildCandidates())
+        canClaim(audioBookId) || onlyPausedInTheWay(audioBookId)
+
+    /** Whether nothing but paused books with nothing offline keeps [audioBookId] from the slot. */
+    suspend fun onlyPausedInTheWay(audioBookId: String): Boolean =
+        DownloadSlotResolver.onlyPausedRivals(audioBookId, buildCandidates())
 
     private fun filesExist(localPath: String?): Boolean {
         if (localPath.isNullOrBlank()) return false
@@ -209,6 +213,7 @@ internal suspend fun assembleSlotCandidates(
             progressUpdatedAt = progressMillis(bookId),
             completedAt = row?.completedAt,
             startedAt = row?.startedAt,
+            downloadedBytes = row?.downloadedBytes ?: 0,
         )
     }
 }

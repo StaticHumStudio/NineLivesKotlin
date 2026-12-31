@@ -116,6 +116,13 @@ class DownloadSlotCandidatesTest {
         }
     }
 
+    @Test
+    fun `a candidate carries the bytes its row has`() = runBlocking {
+        val half = row("a", DownloadStatus.Downloading, startedAt = 1).copy(downloadedBytes = 54)
+        val candidate = assembleSlotCandidates(mapOf("a" to listOf(half)), mapOf("a" to slot("a")), { false }, { null }).single()
+        assertEquals(54L, candidate.downloadedBytes)
+    }
+
     /** The pre-change builder, fed the whole library, kept here as the oracle. */
     private suspend fun formerBuilder(
         allBooks: List<SlotBookRow>,

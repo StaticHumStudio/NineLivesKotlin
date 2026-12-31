@@ -361,4 +361,16 @@ class FreeTierTest {
         assertEquals(FreeTier.DEFAULT_DOSSIER_PERIOD, DossierPeriod.THIRTY_DAYS)
         assertTrue(FreeTier.DEFAULT_DOSSIER_PERIOD in FreeTier.DOSSIER_PERIODS)
     }
+
+    // ─── The refused download ─────────────────────────────────────────────────
+
+    /** It said to delete the one you have, with nothing downloaded and only a paused entry in the way. */
+    @Test
+    fun `a paused download in the way is not called one to delete`() {
+        val paused = FreeTier.downloadSlotNotice(onlyPausedInTheWay = true)
+
+        assertFalse(paused, paused.contains("Delete"))
+        assertTrue(paused, paused.contains("paused") && paused.contains("Cancel it in Downloads"))
+        assertEquals(FreeTier.DOWNLOAD_SLOT_NOTICE, FreeTier.downloadSlotNotice(onlyPausedInTheWay = false))
+    }
 }

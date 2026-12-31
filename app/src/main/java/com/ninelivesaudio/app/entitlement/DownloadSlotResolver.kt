@@ -31,6 +31,8 @@ data class SlotCandidate(
     val progressUpdatedAt: Long?,
     val completedAt: Long?,
     val startedAt: Long?,
+    /** Bytes of an unfinished download already on the phone, from its row. */
+    val downloadedBytes: Long = 0,
 )
 
 /**
@@ -79,7 +81,7 @@ object DownloadSlotResolver {
      * is downloading.
      *
      * Ladder, in order: most recently played, then most recently completed, then
-     * most recently started, then lowest id. The last rung exists so the answer
+     * most already downloaded, then most recently started, then lowest id. The last rung exists so the answer
      * is deterministic even when a book has no timestamps at all. A rule that
      * can return different winners for identical state is not a slot.
      */
@@ -135,12 +137,22 @@ object DownloadSlotResolver {
     private val WINNER_ORDER: Comparator<SlotCandidate> =
         compareByDescending(nullsFirst<Long>()) { it: SlotCandidate -> it.progressUpdatedAt }
             .thenByDescending(nullsFirst<Long>()) { it.completedAt }
+            .thenByDescending { it.bytesHere() }
             .thenByDescending(nullsFirst<Long>()) { it.startedAt }
             .thenBy { it.audioBookId }
 
+    /**
+     * How much of the book is on the phone. A finished one counts as all of
+     * it, so finished books never compete on size and never lose to a part.
+     */
+    private fun SlotCandidate.bytesHere(): Long =
+        if (downloadStatus in PRE_COMPLETION && !hasOfflineCopy()) downloadedBytes else Long.MAX_VALUE
+
+    private fun SlotCandidate.hasOfflineCopy(): Boolean = isDownloaded && hasLocalPath && filesExist
+
     /** Paused before it finished: nothing is moving and there is no offline copy. */
     private fun SlotCandidate.isOnlyPaused(): Boolean =
-        downloadStatus == DownloadStatus.Paused && !(isDownloaded && hasLocalPath && filesExist)
+        downloadStatus == DownloadStatus.Paused && !hasOfflineCopy()
 
     private fun SlotCandidate.occupiesSlot(): Boolean {
         // First and unconditional. Local-folder books have no DownloadItems row

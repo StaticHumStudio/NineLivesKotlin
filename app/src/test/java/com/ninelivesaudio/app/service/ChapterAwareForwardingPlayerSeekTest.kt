@@ -4,6 +4,7 @@ import androidx.media3.common.Player
 import com.ninelivesaudio.app.domain.model.Chapter
 import java.lang.reflect.Proxy
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ChapterAwareForwardingPlayerSeekTest {
@@ -66,6 +67,69 @@ class ChapterAwareForwardingPlayerSeekTest {
         player.parkedAtEnd = true
         player.seekTo(2, 90_000L)
         assertEquals(listOf(2 to 90_000L), seeks)
+    }
+
+    // Next used to seek to the chapter's end, which in the last chapter is the
+    // end of the book and marked it finished.
+    @Test
+    fun `both next commands on a book with chapters go to the chapter handler only`() {
+        val calls = mutableListOf<String>()
+        val player = nextPlayer(calls).apply {
+            chapters = listOf(Chapter(id = 0, start = 0.0, end = 100.0))
+            currentChapter = chapters[0]
+            currentChapterIndex = 0
+        }
+
+        player.seekToNext()
+        player.seekToNextMediaItem()
+        // Between two chapters there is no current one, and it is still not a file skip.
+        player.currentChapter = null
+        player.seekToNext()
+
+        assertEquals(listOf("chapter", "chapter", "chapter"), calls)
+    }
+
+    @Test
+    fun `both next commands on a book without chapters stay with the player`() {
+        val calls = mutableListOf<String>()
+        val player = nextPlayer(calls)
+
+        player.seekToNext()
+        player.seekToNextMediaItem()
+
+        assertEquals(listOf("seekToNext", "seekToNextMediaItem"), calls)
+    }
+
+    @Test
+    fun `next stays available in the last chapter`() {
+        // Hidden, a headset's next would skip a whole file instead.
+        val player = nextPlayer(mutableListOf()).apply {
+            chapters = listOf(Chapter(id = 0, start = 0.0, end = 100.0))
+            currentChapter = chapters[0]
+            currentChapterIndex = 0
+        }
+        assertTrue(player.isCommandAvailable(Player.COMMAND_SEEK_TO_NEXT))
+    }
+
+    @Test
+    fun `a controller seek to a chapter's start stays in that chapter`() {
+        val seeks = mutableListOf<Long>()
+        val player = ChapterAwareForwardingPlayer(noOpPlayer()).apply {
+            seekHandler = { seeks += it }
+            currentChapter = Chapter(id = 1, start = 10.0005, end = 20.0)
+        }
+        player.seekTo(0L)
+        assertEquals(listOf(10_001L), seeks)
+    }
+
+    private fun nextPlayer(calls: MutableList<String>) = ChapterAwareForwardingPlayer(
+        Proxy.newProxyInstance(Player::class.java.classLoader, arrayOf(Player::class.java)) { _, method, _ ->
+            if (method.name.startsWith("seek")) calls += method.name
+            if (method.name == "getAvailableCommands") Player.Commands.EMPTY else null
+        } as Player,
+    ).apply {
+        seekHandler = { calls += "seek" }
+        nextChapterHandler = { calls += "chapter" }
     }
 
     private fun singleTrackPlayer(durationMs: Long, positionMs: Long): Player = Proxy.newProxyInstance(

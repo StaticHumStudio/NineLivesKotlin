@@ -87,6 +87,13 @@ class RefusedDeliveryTest {
             )
         }
 
+        /** Played to its end with no server around. */
+        fun finished(book: String) {
+            listenedTo(book)
+            rows.replaceAll { if (it.itemId == book) it.copy(currentTime = 3_599.6, isFinished = 1) else it }
+            sessions.replaceAll { if (it.itemId == book) it.copy(currentTime = 3_599.6) else it }
+        }
+
         fun unsent(book: String) = rows.count { it.itemId == book } to
             unsentSessions(book)
 
@@ -141,6 +148,69 @@ class RefusedDeliveryTest {
         assertTrue(phone.flush())
         assertEquals(0 to 0, phone.unsent("deleted"))
         assertTrue(phone.repository.serverSaidGone("deleted"))
+    }
+
+    private val keptOwn = """{"id":"s","success":true,"progressSynced":false}"""
+
+    private fun progress(at: Double, finished: Boolean = false) =
+        200 to """{"libraryItemId":"book","currentTime":$at,"progress":0.5,"isFinished":$finished,"lastUpdate":1794694000000}"""
+
+    private fun FakeAudiobookshelf.finishedRequests() =
+        requests("/api/me/progress/book").count { it.method == "PATCH" && "\"isFinished\":true" in it.body }
+
+    /**
+     * A server with no progress for a book dates the spot when it arrives, so
+     * the same finish sent again is older than what the server then has.
+     */
+    @Test
+    fun `a finished mark that failed is sent again when the server still has our spot`() = onPhone { server, phone ->
+        phone.finished("book")
+        var held = progress(3_600.0)
+        var patchAnswer = 500 to ""
+        server.onProgress = { method, _ ->
+            if (method != "PATCH") held else patchAnswer.also { if (it.first == 200) held = progress(3_600.0, finished = true) }
+        }
+        assertFalse(phone.flush())
+        assertEquals(1, phone.unsent("book").first)
+
+        // The spot landed. From here on the server refuses it as old.
+        server.sessionFailures["book"] = keptOwn
+        assertFalse(phone.flush())
+        assertEquals(1, phone.unsent("book").first)
+
+        patchAnswer = 200 to ""
+        assertTrue(phone.flush())
+        assertEquals(0 to 0, phone.unsent("book"))
+        assertEquals(3, server.finishedRequests())
+    }
+
+    @Test
+    fun `a finish the server refused for another device's progress is not forced on it`() {
+        listOf(progress(1_200.0), progress(0.0), progress(3_600.0, finished = true), 404 to "").forEach { held ->
+            onPhone { server, phone ->
+                phone.finished("book")
+                server.sessionFailures["book"] = keptOwn
+                server.onProgress = { _, _ -> held }
+
+                assertTrue(phone.flush())
+
+                assertEquals(0 to 0, phone.unsent("book"))
+                assertEquals(0, server.finishedRequests())
+            }
+        }
+    }
+
+    @Test
+    fun `a refused finish waits when the server's progress cannot be read`() = onPhone { server, phone ->
+        phone.finished("book")
+        server.sessionFailures["book"] = keptOwn
+        server.onProgress = { _, _ -> 500 to "" }
+
+        assertFalse(phone.flush())
+
+        // The listening landed. Only the finished spot is still to go.
+        assertEquals(1 to 0, phone.unsent("book"))
+        assertEquals(0, server.finishedRequests())
     }
 
     @Test

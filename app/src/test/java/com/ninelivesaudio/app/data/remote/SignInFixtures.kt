@@ -65,6 +65,8 @@ internal class FakeAudiobookshelf(@Volatile var generation: Generation) : Closea
     val sessionFailures = ConcurrentHashMap<String, String>()
     /** The books each offline session sync carried, in order. */
     val sessionSyncs = CopyOnWriteArrayList<String>()
+    /** Stands in for reads (GET) and writes (PATCH) of one book's progress when set. */
+    @Volatile var onProgress: ((method: String, itemId: String) -> Pair<Int, String>)? = null
 
     fun requests(path: String) = seen.filter { it.path == path }
     fun expireAccessTokens() = liveAccess.clear()
@@ -131,6 +133,8 @@ internal class FakeAudiobookshelf(@Volatile var generation: Generation) : Closea
                     sessionFailures[it] ?: """{"id":"s","success":true,"progressSynced":true}"""
                 }
             }
+            path.startsWith("/api/me/progress/") && onProgress != null ->
+                onProgress!!.invoke(exchange.requestMethod, path.substringAfterLast('/'))
             path == "/api/me" -> 200 to """{"id":"${userId(bearer)}","mediaProgress":[],"bookmarks":[]}"""
             path == "/audio/away" -> { exchange.responseHeaders.add("Location", redirectTo); 302 to "" }
             path == "/audio/moved" -> { exchange.responseHeaders.add("Location", "/audio/track"); 302 to "" }

@@ -919,13 +919,22 @@ class ProgressRepository @Inject constructor(
                 }
                 // The session sync carries no finished flag. A finished spot
                 // the server took is marked finished outright, as live
-                // playback does.
-                val carrierTook = plan.carrierIndex?.let { outcome.progressSynced.getOrNull(it) } == true
-                if (latest != null && latest.isFinished == 1 && carrierTook) {
-                    val marked = withTimeoutOrNull(PROGRESS_SERVER_CALL_TIMEOUT) {
-                        apiService.updateProgress(itemId, latest.currentTime, true, latest.duration)
-                    } ?: false
-                    if (!marked) return ItemDelivery.UNAVAILABLE
+                // playback does. One it refused may be this same spot from an
+                // earlier try whose mark failed, so the server is asked.
+                val carrier = plan.carrierIndex?.let { plan.sessions[it] }
+                if (latest != null && latest.isFinished == 1 && carrier != null) {
+                    val carrierTook = outcome.progressSynced.getOrNull(plan.carrierIndex) == true
+                    val markIsMissing = carrierTook || when (val read = readServerProgressWithin(itemId)) {
+                        is ServerProgressRead.Found -> serverLacksOurFinishedMark(read.progress, carrier.currentTime)
+                        ServerProgressRead.Missing -> false
+                        ServerProgressRead.Unavailable -> return ItemDelivery.UNAVAILABLE
+                    }
+                    if (markIsMissing) {
+                        val marked = withTimeoutOrNull(PROGRESS_SERVER_CALL_TIMEOUT) {
+                            apiService.updateProgress(itemId, latest.currentTime, true, latest.duration)
+                        } ?: false
+                        if (!marked) return ItemDelivery.UNAVAILABLE
+                    }
                 }
                 if (currentRows.isNotEmpty()) acknowledgeRows()
                 withContext(NonCancellable) {
@@ -1509,6 +1518,18 @@ internal fun sessionRecordedWithQueuedSpot(session: OfflineListeningSessionEntit
     session.updatedAt >= queued.timestampMs &&
         session.updatedAt - queued.timestampMs <= OFFLINE_SESSION_GAP_MS &&
         kotlin.math.abs(session.currentTime - queued.positionSeconds) <= SAME_SPOT_TOLERANCE_SECONDS
+
+/**
+ * Whether the server holds the finished spot sent as [sentPositionSeconds]
+ * without its finished mark. Audiobookshelf dates progress it creates, and
+ * progress from an open session, by when it arrived, so it refuses the same
+ * spot sent again as older than what it has. Anything else it holds is
+ * another device's word and stands.
+ */
+internal fun serverLacksOurFinishedMark(server: UserProgress, sentPositionSeconds: Double): Boolean =
+    !server.isFinished &&
+        kotlin.math.abs(serverProgressPositionSeconds(server, durationSeconds = null) - sentPositionSeconds) <=
+        SAME_SPOT_TOLERANCE_SECONDS
 
 /** Spots this close are the same spot. */
 internal const val SAME_SPOT_TOLERANCE_SECONDS = 1.0

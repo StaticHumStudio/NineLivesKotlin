@@ -97,7 +97,7 @@ internal enum class CancelKeepReason {
     /**
      * The root is a user-picked download folder. Other tools can write there
      * (a `.part` file from a browser or a sync app looks just like ours), so
-     * cancel never deletes anything from it.
+     * cancel only takes half downloaded tracks whose note names this book.
      */
     USER_FOLDER,
 
@@ -161,7 +161,9 @@ internal sealed interface CancelCleanupDecision {
  * - the folder holds a subdirectory, a symlink, or anything not a plain file.
  *
  * Otherwise every file goes and then the empty folder. That only ever happens
- * in the app's own storage, which nothing else can write to.
+ * in the app's own storage, which nothing else can write to. After a Keep the
+ * caller still removes this book's own half downloaded tracks, see
+ * [removeOwnPartials].
  *
  * Content URIs in [otherBookPaths] are skipped. They come from the Storage
  * Access Framework, which cannot reach app storage on API 30+, and a
@@ -224,6 +226,19 @@ internal fun applyCancelCleanup(decision: CancelCleanupDecision.Delete): Int {
     // up since the decision stays.
     runCatching { Files.deleteIfExists(folder.toPath()) }
     return deleted
+}
+
+/**
+ * Delete [audioBookId]'s half downloaded tracks from [location] and nothing
+ * else, then the folder if that emptied it. Their notes prove whose they are
+ * (see [partialsOf]), so this is safe where [decideCancelCleanup] keeps the
+ * folder: a user-picked root, or a folder another book uses too. Returns how
+ * many files went.
+ */
+internal fun removeOwnPartials(location: DownloadLocation, audioBookId: String): Int {
+    val folder = (containedFolder(location) as? Containment.Inside)?.folder ?: return 0
+    val files = partialsOf(folder, audioBookId)
+    return if (files.isEmpty()) 0 else applyCancelCleanup(CancelCleanupDecision.Delete(folder, files))
 }
 
 /**
@@ -401,7 +416,7 @@ private fun decideDownloadDelete(
     val claimedByOthers = sameFolder.flatMapTo(HashSet()) { it.fileNames.orEmpty() }
     val own = ownFileNames.filterNot { it in claimedByOthers }
     val targets = buildSet {
-        own.forEach { add(it); add("$it.part") }
+        own.forEach { add(it); add(partFileName(it)); add(partialNoteName(it)) }
         if (sameFolder.isEmpty()) add(COVER_FILE_NAME)
     }
     return CancelCleanupDecision.Delete(folder, plainFiles.filter { it.name in targets })
@@ -413,7 +428,11 @@ internal data class DownloadOwnerRow(
     val status: Int,
     /** Bytes on record. Above zero, the download has started writing (see [bookDownloadFolder]). */
     val downloadedBytes: Long = 0,
-)
+) {
+    /** Still in the user's downloads: waiting, running, paused or failed. */
+    val isUnfinished: Boolean
+        get() = status != DownloadStatus.Completed.ordinal && status != DownloadStatus.Cancelled.ordinal
+}
 
 /**
  * Books other than [excludeBookId] that may still be writing to their folder,

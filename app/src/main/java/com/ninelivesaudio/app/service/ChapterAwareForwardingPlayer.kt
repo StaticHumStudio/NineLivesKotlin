@@ -41,9 +41,8 @@ class ChapterAwareForwardingPlayer(
     var parkedAtEnd: Boolean = false
 
     /**
-     * Delegates a track-indexed seek on a parked or just finished book without
-     * chapters back to PlaybackManager, which turns the track position into a
-     * book position.
+     * Delegates a track-indexed seek on a parked or just finished book back to
+     * PlaybackManager, which turns the track position into a book position.
      */
     var indexedSeekHandler: ((Int, Long) -> Unit)? = null
 
@@ -196,6 +195,23 @@ class ChapterAwareForwardingPlayer(
         }
     }
 
+    /**
+     * Media3 answers a controller's Play on a finished book with this, then
+     * play(). Passed on, it took the player off its end, and play() resumed the
+     * last file there unclaimed. play() alone starts the book over from 0:00,
+     * claimed. With no play() after it, the book stays finished at its end.
+     */
+    override fun seekToDefaultPosition() {
+        if (!justFinished()) super.seekToDefaultPosition()
+    }
+
+    /** A pick from a controller's queue. Just finished, it claims the book like any seek. */
+    override fun seekToDefaultPosition(mediaItemIndex: Int) {
+        val handler = indexedSeekHandler
+        if (justFinished() && handler != null) handler(mediaItemIndex, 0L)
+        else super.seekToDefaultPosition(mediaItemIndex)
+    }
+
     /** Whether the book played to its end and still sits there. */
     private fun justFinished(): Boolean = super.getPlaybackState() == Player.STATE_ENDED
 
@@ -235,6 +251,14 @@ class ChapterAwareForwardingPlayer(
         )
         val targetChapter = chapters.getOrNull(target)
         handler(if (targetChapter != null) chapterStartMs(targetChapter.start) else 0L)
+    }
+
+    /** Previous file. Just finished, it claims the book like any seek. */
+    override fun seekToPreviousMediaItem() {
+        val previous = super.getPreviousMediaItemIndex()
+        val handler = indexedSeekHandler
+        if (justFinished() && handler != null && previous != C.INDEX_UNSET) handler(previous, 0L)
+        else super.seekToPreviousMediaItem()
     }
 
     override fun hasNextMediaItem(): Boolean {

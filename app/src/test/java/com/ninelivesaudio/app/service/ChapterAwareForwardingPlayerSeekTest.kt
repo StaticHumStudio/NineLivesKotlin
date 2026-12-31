@@ -1,6 +1,7 @@
 package com.ninelivesaudio.app.service
 
 import androidx.media3.common.Player
+import androidx.media3.common.util.Util
 import com.ninelivesaudio.app.domain.model.Chapter
 import java.lang.reflect.Proxy
 import org.junit.Assert.assertEquals
@@ -83,6 +84,40 @@ class ChapterAwareForwardingPlayerSeekTest {
         assertEquals(listOf(2 to 90_000L, 1 to 60_000L, 2 to 0L), seeks)
     }
 
+    // Media3 answers a controller's Play on a finished book with a seek to the
+    // last file's start, then play(). The seek took the player off its end, so
+    // play() resumed there unclaimed instead of starting the book over.
+    @Test
+    fun `a controller's Play on a finished book only reaches the book's play`() {
+        val calls = mutableListOf<String>()
+        val player = ChapterAwareForwardingPlayer(multiFilePlayer(calls, Player.STATE_ENDED))
+        player.playHandler = { calls += "play" }
+        player.indexedSeekHandler = { index, ms -> calls += "book seek $index $ms" }
+        assertTrue(Util.handlePlayButtonAction(player))
+        assertEquals(listOf("play"), calls)
+    }
+
+    @Test
+    fun `file skips on a finished book go through the book's seek`() {
+        val calls = mutableListOf<String>()
+        val player = ChapterAwareForwardingPlayer(multiFilePlayer(calls, Player.STATE_ENDED))
+        player.indexedSeekHandler = { index, ms -> calls += "book seek $index $ms" }
+        player.seekToPreviousMediaItem()
+        player.seekToDefaultPosition(0)
+        assertEquals(listOf("book seek 1 0", "book seek 0 0"), calls)
+    }
+
+    @Test
+    fun `default and file seeks on an unfinished book stay with the player`() {
+        val calls = mutableListOf<String>()
+        val player = ChapterAwareForwardingPlayer(multiFilePlayer(calls, Player.STATE_READY))
+        player.indexedSeekHandler = { index, ms -> calls += "book seek $index $ms" }
+        player.seekToDefaultPosition()
+        player.seekToDefaultPosition(0)
+        player.seekToPreviousMediaItem()
+        assertEquals(listOf("seekToDefaultPosition", "seekToDefaultPosition", "seekToPreviousMediaItem"), calls)
+    }
+
     // Next used to seek to the chapter's end, which in the last chapter is the
     // end of the book and marked it finished.
     @Test
@@ -145,6 +180,21 @@ class ChapterAwareForwardingPlayerSeekTest {
         seekHandler = { calls += "seek" }
         nextChapterHandler = { calls += "chapter" }
     }
+
+    /** Three files, on the last one. Records the seeks that reach the player itself. */
+    private fun multiFilePlayer(calls: MutableList<String>, state: Int): Player = Proxy.newProxyInstance(
+        Player::class.java.classLoader,
+        arrayOf(Player::class.java),
+    ) { _, method, _ ->
+        if (method.name.startsWith("seek")) calls += method.name
+        when (method.name) {
+            "getPlaybackState" -> state
+            "isCommandAvailable" -> true
+            "getCurrentMediaItemIndex" -> 2
+            "getPreviousMediaItemIndex" -> 1
+            else -> null
+        }
+    } as Player
 
     private fun singleTrackPlayer(
         durationMs: Long,

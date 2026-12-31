@@ -21,6 +21,11 @@ class PlaybackErrorMessageTest {
     }
 
     @Test
+    fun `a book found finished elsewhere says so and what Play does next`() {
+        assertEquals(FINISHED_ELSEWHERE_MESSAGE, PlaybackEvent.FinishedElsewhere.userMessage())
+    }
+
+    @Test
     fun `events that are not errors show nothing`() {
         assertNull(PlaybackEvent.BookFinished.userMessage())
         assertNull(PlaybackEvent.TrackChanged(2).userMessage())

@@ -105,13 +105,18 @@ internal fun retainedRetryStillApplies(
  * then reclaims sync ownership, and only then re-arms the book's terminal
  * write and prepares the player. Re-arming before the wait let a stop or a
  * new load that landed during it write the book's end a second time.
+ *
+ * [settle] answers whether the book may play. When it finds the book finished
+ * on another device nothing plays, so [release] hands the book back to the
+ * progress import, as the error had left it.
  */
 internal suspend fun runTerminalRetry(
     pending: PendingTerminalOwner,
     bookId: String,
     isCurrent: () -> Boolean,
     claimOwnership: suspend () -> Boolean,
-    settle: suspend () -> Unit = {},
+    settle: suspend () -> Boolean = { true },
+    release: suspend () -> Unit = {},
     rearm: () -> Unit,
     prepare: () -> Unit,
 ): Boolean {
@@ -120,8 +125,12 @@ internal suspend fun runTerminalRetry(
         if (claimOwnership()) {
             // Ask the server for the book's spot first, as a resume does
             // (#118). Another load or a stop may take the book meanwhile.
-            settle()
+            val mayPlay = settle()
             if (!isCurrent()) return@runAfterPending
+            if (!mayPlay) {
+                release()
+                return@runAfterPending
+            }
             rearm()
             prepare()
             prepared = true

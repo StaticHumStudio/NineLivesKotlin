@@ -702,10 +702,43 @@ internal fun bookEndLength(serverLength: Duration, trackTotal: Duration): Durati
  * Whether a load that came from a Play tap (the mini player's reload, the
  * widgets) plays once it lands. A finished book loads parked at its end, and
  * Play on a parked book starts it over. Any other book already played on
- * load. A book that lost the player meanwhile is left alone.
+ * load. A book that lost the player meanwhile is left alone, and so is one
+ * this load found finished on another device ([playFoundFinish]).
  */
-internal fun playAfterLoad(loaded: Boolean, parked: Boolean, currentBookId: String?, loadedBookId: String): Boolean =
-    loaded && parked && currentBookId == loadedBookId
+internal fun playAfterLoad(
+    loaded: Boolean,
+    parked: Boolean,
+    foundFinished: Boolean,
+    currentBookId: String?,
+    loadedBookId: String,
+): Boolean =
+    loaded && parked && !foundFinished && currentBookId == loadedBookId
+
+/**
+ * Whether this Play is what found the book finished on another device. It
+ * then leaves the book parked at its end, shown as finished, and the next
+ * Play starts it over. Starting over at once would write 0:00 over the
+ * server's finished mark before the listener ever saw it. A book that
+ * already showed as finished when Play was pressed starts over right away.
+ */
+internal fun playFoundFinish(parkedNow: Boolean, finishedBefore: Boolean): Boolean = parkedNow && !finishedBefore
+
+/**
+ * Whether a book counted as finished before a load asked the server. A book
+ * the player shows goes by what it shows ([shownFinished], null for any other
+ * book): a sync can mark a stopped book finished while its old spot stays on
+ * screen. Any other book goes by its saved place, or without one by the
+ * library's own flag.
+ */
+internal fun finishedBeforeLoad(
+    shownFinished: Boolean?,
+    saved: Pair<Duration, Boolean>?,
+    book: AudioBook,
+): Boolean = when {
+    shownFinished != null -> shownFinished
+    saved != null -> saved.second || positionAtBookEnd(saved.first, book.duration)
+    else -> book.isFinished || positionAtBookEnd(book.currentTime, book.duration)
+}
 
 /**
  * The book position of [positionMs] into track [index], given the cumulative
@@ -1358,7 +1391,10 @@ class PlaybackManager @Inject constructor(
             }
 
             withContext(Dispatchers.Main) {
-                loadAudioBookOwned(loadRequest, book, skipServiceStart = true)
+                // Media3 plays whatever this load answers with. A book it just
+                // found finished on another device stays parked instead, and a
+                // load that says no gets no play after it (see autoLoadResult).
+                loadAudioBookOwned(loadRequest, book, skipServiceStart = true) && !loadFoundFinish
             }
         }
     }
@@ -1487,13 +1523,35 @@ class PlaybackManager @Inject constructor(
     // are judged against the same end.
     private var parkedEndLength = Duration.ZERO
 
+    // Whether the last load to finish is what found its book finished on
+    // another device (see playFoundFinish).
+    private var loadFoundFinish = false
+
+    /** Whether the player shows its book at the end, parked or just completed. */
+    private fun showsBookFinished(): Boolean {
+        val book = _currentBook.value ?: return false
+        return positionAtBookEnd(_position.value, bookEndLength(book.duration, _duration.value))
+    }
+
+    /**
+     * Say that the Play just pressed found the book finished. Posted, so a
+     * history row that loads the book and then seeks back into it, in the
+     * same turn, says nothing.
+     */
+    private fun announceFinishedElsewhere(bookId: String) {
+        scope.launch {
+            if (parkedAtEnd && _currentBook.value?.id == bookId) _events.tryEmit(PlaybackEvent.FinishedElsewhere)
+        }
+    }
+
     /**
      * Load [book] for a Play tap. A finished book loads parked at its end,
-     * and Play on a parked book starts it over, so this plays it.
+     * and Play on a parked book starts it over, so this plays it, unless the
+     * load is what found it finished.
      */
     suspend fun loadAudioBookForPlay(book: AudioBook): Boolean {
         val loaded = loadAudioBook(book)
-        if (playAfterLoad(loaded, parkedAtEnd, _currentBook.value?.id, book.id)) play()
+        if (playAfterLoad(loaded, parkedAtEnd, loadFoundFinish, _currentBook.value?.id, book.id)) play()
         return loaded
     }
 
@@ -1893,6 +1951,8 @@ class PlaybackManager @Inject constructor(
             return false
         }
         pendingTerminalOwner.await(book.id)
+        // Read before the server is asked, and before the load moves anything.
+        val finishedBefore = wasFinishedBeforeLoad(book)
         if (!playbackLoadOwner.claim(loadRequest)) return false
         // A Play still asking the server about the previous book stands down.
         pendingResume.cancel()
@@ -2255,6 +2315,7 @@ class PlaybackManager @Inject constructor(
             // becomes current in the same main thread turn that prepares it.
             setParkedAtEnd(placement.parkedAtEnd)
             parkedEndLength = bookEndLength(effectiveBook.duration, trackTotal)
+            loadFoundFinish = playFoundFinish(placement.parkedAtEnd, finishedBefore)
             publishLoadedBook(loadRequest, effectiveBook, startPosition, isLocal, initialChapter, initialChapterIndex)
             loadSession.published()
 
@@ -2278,6 +2339,7 @@ class PlaybackManager @Inject constructor(
             // already saved as finished. Play or a seek back re-arms it.
             retainedBookFinalized = placement.parkedAtEnd
             _events.tryEmit(PlaybackEvent.BookLoaded(effectiveBook))
+            if (loadFoundFinish && userStartedLoad) announceFinishedElsewhere(effectiveBook.id)
 
             settingsManager.saveCurrentPlaybackBookId(effectiveBook.id)
 
@@ -2309,6 +2371,18 @@ class PlaybackManager @Inject constructor(
                 scope.launch(Dispatchers.IO) { closeSession(abandonedSession) }
             }
         }
+    }
+
+    private suspend fun wasFinishedBeforeLoad(book: AudioBook): Boolean {
+        val shownFinished = if (_currentBook.value?.id == book.id) showsBookFinished() else null
+        val saved = try {
+            withContext(Dispatchers.IO) { progressRepository.getPlaybackProgress(book.id) }
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (_: Exception) {
+            null
+        }
+        return finishedBeforeLoad(shownFinished, saved, book)
     }
 
     /**
@@ -2653,6 +2727,8 @@ class PlaybackManager @Inject constructor(
     fun play() {
         restoreQuiet.userPlay()
         val retained = _currentBook.value
+        // Read at the press. The server's answer may park the book later.
+        val finishedBefore = showsBookFinished()
         when (
             playAction(
                 bookLoading = stagedLoad.book.value != null,
@@ -2670,7 +2746,8 @@ class PlaybackManager @Inject constructor(
             // Resuming that would prepare an empty playlist, which ends at once
             // and marks the book finished. Reload it instead.
             PlayAction.RELOAD_RETAINED -> {
-                // This load came from Play, so a finished book starts over.
+                // This load came from Play, so a finished book starts over,
+                // unless this Play is what finds it finished.
                 scope.launch { loadAudioBookForPlay(retained!!) }
                 return
             }
@@ -2713,19 +2790,18 @@ class PlaybackManager @Inject constructor(
                         // Another device may have moved the book since the
                         // error, so the retry asks the server like a resume.
                         settle = {
-                            if (
-                                resumeAsksServerFirst(
-                                    isRemoteBook = !retained.isLocal,
-                                    serverMode = settingsManager.currentSettings.appMode == AppMode.AUDIOBOOKSHELF,
-                                    serverReachable = serverAnswersSpotChecks(connectivityMonitor.connectionStatus.value),
-                                    pausedAtMs = pausedAtTimestamp,
-                                    nowMs = System.currentTimeMillis(),
-                                    serverCheckedAtMs = serverSpotCheckedAt?.takeIf { it.first == bookId }?.second,
-                                )
-                            ) {
-                                takeServerSpotBeforePlay(retained, player)
-                            }
+                            val asks = resumeAsksServerFirst(
+                                isRemoteBook = !retained.isLocal,
+                                serverMode = settingsManager.currentSettings.appMode == AppMode.AUDIOBOOKSHELF,
+                                serverReachable = serverAnswersSpotChecks(connectivityMonitor.connectionStatus.value),
+                                pausedAtMs = pausedAtTimestamp,
+                                nowMs = System.currentTimeMillis(),
+                                serverCheckedAtMs = serverSpotCheckedAt?.takeIf { it.first == bookId }?.second,
+                            )
+                            (!asks || takeServerSpotBeforePlay(retained, player)) &&
+                                !heldAsFoundFinish(retained, player, finishedBefore)
                         },
+                        release = { syncManager.releaseActivePlaybackItem(bookId) },
                         rearm = { if (player.mediaItemCount > 0) retainedBookFinalized = false },
                         prepare = {
                             startPlaybackService()
@@ -2753,7 +2829,9 @@ class PlaybackManager @Inject constructor(
                     if (pendingResume.isPending) return
                     pendingResume.start(
                         scope,
-                        settle = { takeServerSpotBeforePlay(book, player) },
+                        settle = {
+                            takeServerSpotBeforePlay(book, player) && !heldAsFoundFinish(book, player, finishedBefore)
+                        },
                         resume = { resumePlayer(player) },
                     )
                 } else {
@@ -2817,6 +2895,21 @@ class PlaybackManager @Inject constructor(
                 )
             )
         }
+        return true
+    }
+
+    /**
+     * Whether this Play stops here because it found [book] finished on
+     * another device ([playFoundFinish]). Judged by where the book is now,
+     * not by the server's answer: a sync running alongside, or an earlier
+     * press, can park it too.
+     */
+    private fun heldAsFoundFinish(book: AudioBook, player: ExoPlayer, finishedBefore: Boolean): Boolean {
+        if (!playFoundFinish(parkedAtEnd, finishedBefore)) return false
+        Log.d(TAG, "play: ${book.id} was finished on another device, left parked at its end")
+        // An error leaves the player still meaning to play.
+        player.playWhenReady = false
+        announceFinishedElsewhere(book.id)
         return true
     }
 
@@ -5011,4 +5104,6 @@ sealed class PlaybackEvent {
     data class TrackChanged(val index: Int) : PlaybackEvent()
     data class Error(val message: String) : PlaybackEvent()
     data object BookFinished : PlaybackEvent()
+    /** Play found the book finished on another device and left it parked at its end. */
+    data object FinishedElsewhere : PlaybackEvent()
 }

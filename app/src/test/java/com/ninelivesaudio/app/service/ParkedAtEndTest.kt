@@ -1,5 +1,6 @@
 package com.ninelivesaudio.app.service
 
+import com.ninelivesaudio.app.domain.model.AudioBook
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -114,10 +115,48 @@ class ParkedAtEndTest {
 
     @Test
     fun `a load made to play starts a parked book over`() {
-        assertTrue(playAfterLoad(loaded = true, parked = true, currentBookId = "b", loadedBookId = "b"))
-        assertFalse(playAfterLoad(loaded = true, parked = false, currentBookId = "b", loadedBookId = "b"))
-        assertFalse(playAfterLoad(loaded = false, parked = true, currentBookId = "b", loadedBookId = "b"))
+        assertTrue(playAfterLoad(loaded = true, parked = true, foundFinished = false, currentBookId = "b", loadedBookId = "b"))
+        assertFalse(playAfterLoad(loaded = true, parked = false, foundFinished = false, currentBookId = "b", loadedBookId = "b"))
+        assertFalse(playAfterLoad(loaded = false, parked = true, foundFinished = false, currentBookId = "b", loadedBookId = "b"))
         // Another book took the player meanwhile.
-        assertFalse(playAfterLoad(loaded = true, parked = true, currentBookId = "other", loadedBookId = "b"))
+        assertFalse(playAfterLoad(loaded = true, parked = true, foundFinished = false, currentBookId = "other", loadedBookId = "b"))
+    }
+
+    @Test
+    fun `a load made to play that finds the book finished elsewhere leaves it parked`() {
+        assertFalse(playAfterLoad(loaded = true, parked = true, foundFinished = true, currentBookId = "b", loadedBookId = "b"))
+    }
+
+    @Test
+    fun `only the Play that finds the finish is held back`() {
+        // The book showed a spot mid way and the server says finished.
+        assertTrue(playFoundFinish(parkedNow = true, finishedBefore = false))
+        // It already showed as finished, so Play starts it over.
+        assertFalse(playFoundFinish(parkedNow = true, finishedBefore = true))
+        // Not finished, or the user seeked away from the end meanwhile.
+        assertFalse(playFoundFinish(parkedNow = false, finishedBefore = false))
+        assertFalse(playFoundFinish(parkedNow = false, finishedBefore = true))
+    }
+
+    @Test
+    fun `a book the player shows is finished only when it shows its end`() {
+        // A sync marked the stopped book finished, but the player still shows
+        // 3 minutes in, so the listener has not seen it finished.
+        assertFalse(finishedBeforeLoad(shownFinished = positionAtBookEnd(3.minutes, end), saved = end to true, book = AudioBook(id = "b")))
+        assertTrue(finishedBeforeLoad(shownFinished = positionAtBookEnd(end, end), saved = end to true, book = AudioBook(id = "b")))
+    }
+
+    @Test
+    fun `a book the player does not show goes by its saved place`() {
+        val book = AudioBook(id = "b", duration = end)
+        assertTrue(finishedBeforeLoad(shownFinished = null, saved = end to true, book = book))
+        // Finished at the end of tracks shorter than the server's length.
+        assertTrue(finishedBeforeLoad(shownFinished = null, saved = end - 5.seconds to true, book = book))
+        // Saved in its last second, which a load parks too.
+        assertTrue(finishedBeforeLoad(shownFinished = null, saved = end to false, book = book))
+        assertFalse(finishedBeforeLoad(shownFinished = null, saved = 3.minutes to false, book = book))
+        // No saved place: the library's own flag.
+        assertTrue(finishedBeforeLoad(shownFinished = null, saved = null, book = book.copy(isFinished = true)))
+        assertFalse(finishedBeforeLoad(shownFinished = null, saved = null, book = book))
     }
 }

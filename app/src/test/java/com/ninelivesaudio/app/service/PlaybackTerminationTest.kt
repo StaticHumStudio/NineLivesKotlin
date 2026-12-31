@@ -186,7 +186,7 @@ class PlaybackTerminationTest {
             bookId = "a",
             isCurrent = { true },
             claimOwnership = { calls += "claim"; true },
-            settle = { calls += "settle" },
+            settle = { calls += "settle"; true },
             rearm = { calls += "rearm" },
             prepare = { calls += "prepare" },
         )
@@ -204,11 +204,46 @@ class PlaybackTerminationTest {
             bookId = "a",
             isCurrent = { current },
             claimOwnership = { calls += "claim"; true },
-            settle = { calls += "settle"; current = false },
+            settle = { calls += "settle"; current = false; true },
             rearm = { calls += "rearm" },
             prepare = { calls += "prepare" },
         )
         assertFalse(prepared)
+        assertEquals(listOf("claim", "settle"), calls)
+    }
+
+    @Test(timeout = 5_000)
+    fun `a retry that finds the book finished elsewhere prepares nothing and hands the book back`() = runBlocking {
+        val calls = mutableListOf<String>()
+        val prepared = runTerminalRetry(
+            pending = PendingTerminalOwner(),
+            bookId = "a",
+            isCurrent = { true },
+            claimOwnership = { calls += "claim"; true },
+            settle = { calls += "settle"; false },
+            release = { calls += "release" },
+            rearm = { calls += "rearm" },
+            prepare = { calls += "prepare" },
+        )
+        assertFalse(prepared)
+        assertEquals(listOf("claim", "settle", "release"), calls)
+    }
+
+    @Test(timeout = 5_000)
+    fun `a retry overtaken while asking the server leaves the new owner's claim alone`() = runBlocking {
+        var current = true
+        val calls = mutableListOf<String>()
+        runTerminalRetry(
+            pending = PendingTerminalOwner(),
+            bookId = "a",
+            isCurrent = { current },
+            claimOwnership = { calls += "claim"; true },
+            // A reload of the same book took over, so the retry stands down.
+            settle = { calls += "settle"; current = false; false },
+            release = { calls += "release" },
+            rearm = { calls += "rearm" },
+            prepare = { calls += "prepare" },
+        )
         assertEquals(listOf("claim", "settle"), calls)
     }
 

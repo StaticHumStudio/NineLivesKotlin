@@ -1240,7 +1240,9 @@ class PlaybackManager @Inject constructor(
                 seekTo(bookPositionOfTrack(trackDurations, index, positionMs))
             }
             wrapper.previousChapterHandler = { skipToPreviousChapter() }
-            wrapper.nextChapterHandler = { skipToNextChapter() }
+            // With no media loaded a controller's Next does nothing, the same
+            // as its Previous.
+            wrapper.nextChapterHandler = { if (player.mediaItemCount > 0) skipToNextChapter() }
             // Play and pause from the headset, notification and Android Auto
             // take the same path as the app's buttons (#118).
             wrapper.playHandler = { play() }
@@ -2381,9 +2383,6 @@ class PlaybackManager @Inject constructor(
                             if (loadRequest != null) {
                                 // A load's chapters stay staged until it publishes.
                                 stagedLoad.fillChaptersIfEmpty(loadRequest, session.chapters)
-                            } else if (cachedChapters.isEmpty() && session.chapters.isNotEmpty()) {
-                                cachedChapters = session.chapters.sortedBy { it.start }
-                                _chapters.value = cachedChapters
                             }
                             true
                         } else {
@@ -2398,6 +2397,11 @@ class PlaybackManager @Inject constructor(
                         } catch (_: Exception) {}
                         return@withContext
                     }
+                    if (loadRequest == null) {
+                        withContext(Dispatchers.Main) {
+                            publishLateChapters(book.id, session.chapters, requestedGeneration)
+                        }
+                    }
                 }
             } catch (cancellation: CancellationException) {
                 throw cancellation
@@ -2405,6 +2409,28 @@ class PlaybackManager @Inject constructor(
                 Log.e(TAG, "openServerListeningSession: ${e.message}", e)
             }
         }
+    }
+
+    /**
+     * Chapters that arrive with a session opened after the book loaded (an
+     * older download stored without any). The session's player gets them too,
+     * or Next from a headset would skip a whole file. Main thread only. The
+     * position poll then sets the current chapter.
+     */
+    private fun publishLateChapters(bookId: String, fromSession: List<Chapter>, requestedGeneration: Long) {
+        val chapters = lateSessionChapters(
+            current = cachedChapters,
+            fromSession = fromSession,
+            stillCurrent = sessionResultIsCurrent(
+                requestedGeneration = requestedGeneration,
+                currentGeneration = playbackGeneration,
+                requestedBookId = bookId,
+                currentBookId = _currentBook.value?.id,
+            ),
+        ) ?: return
+        chapterPlayer?.chapters = chapters
+        cachedChapters = chapters
+        _chapters.value = chapters
     }
 
     private suspend fun openLocalListeningSession(
@@ -3369,12 +3395,7 @@ class PlaybackManager @Inject constructor(
         if (stagedLoad.book.value != null) return
         val chapters = cachedChapters
         if (chapters.isEmpty()) return
-        // Read the player live. _position is a 500 ms poll that freezes on
-        // pause, so near the 3 s line it can name the wrong chapter. An empty
-        // player (a failed load of another book) reads 0, and so does a book
-        // parked at its end, so keep the shown position there.
-        val live = exoPlayer?.takeIf { it.mediaItemCount > 0 && !parkedAtEnd }
-        val position = if (live != null) getCurrentPosition() else _position.value
+        val position = chapterSkipPosition()
         val seconds = position.toDouble(kotlin.time.DurationUnit.SECONDS)
         val index = chapters.indexOfFirst { seconds >= it.start && seconds < it.end }
             .takeIf { it >= 0 }
@@ -3389,16 +3410,25 @@ class PlaybackManager @Inject constructor(
     }
 
     /**
-     * Next from the notification, a headset or Android Auto: the start of the
-     * next chapter, or nothing in the last one. See [nextChapterTarget].
+     * The Next Chapter button: the start of the next chapter, or nothing in
+     * the last one. See [nextChapterTarget].
      */
-    private fun skipToNextChapter() {
+    fun skipToNextChapter() {
         if (stagedLoad.book.value != null) return
-        // A book parked at its end is past its last chapter, and a stopped
-        // book has no media to move.
-        if (parkedAtEnd || (exoPlayer?.mediaItemCount ?: 0) == 0) return
-        val target = nextChapterTarget(cachedChapters, getCurrentPosition(), _duration.value)
+        val target = nextChapterTarget(cachedChapters, chapterSkipPosition(), _duration.value)
         if (target >= 0) seekToChapter(target)
+    }
+
+    /**
+     * Where a chapter skip starts from. Read from the player live. _position
+     * is a 500 ms poll that freezes on pause, so near a chapter line it can
+     * name the wrong chapter. An empty player (a failed load of another book)
+     * reads 0, and so does a book parked at its end, so keep the shown
+     * position there.
+     */
+    private fun chapterSkipPosition(): Duration {
+        val live = exoPlayer?.takeIf { it.mediaItemCount > 0 && !parkedAtEnd }
+        return if (live != null) getCurrentPosition() else _position.value
     }
 
     fun seekToChapter(chapterIndex: Int) {

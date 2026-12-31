@@ -369,6 +369,10 @@ class PlayerViewModel @Inject constructor(
         playbackManager.skipToPreviousChapter()
     }
 
+    fun skipToNextChapter() {
+        playbackManager.skipToNextChapter()
+    }
+
     // ─── EQ Sheet ──────────────────────────────────────────────────────────
 
     fun toggleEqSheet() {

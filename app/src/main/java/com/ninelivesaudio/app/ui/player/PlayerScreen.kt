@@ -363,10 +363,7 @@ fun PlayerScreen(
             }
 
             IconButton(
-                onClick = {
-                    val nextIndex = uiState.currentChapterIndex + 1
-                    if (nextIndex < uiState.chapters.size) viewModel.seekToChapter(nextIndex)
-                },
+                onClick = viewModel::skipToNextChapter,
                 enabled = uiState.currentChapterIndex < uiState.chapters.size - 1,
             ) {
                 Icon(

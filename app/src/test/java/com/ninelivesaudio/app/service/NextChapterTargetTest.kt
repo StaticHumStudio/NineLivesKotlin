@@ -39,6 +39,27 @@ class NextChapterTargetTest {
     }
 
     @Test
+    fun `an end marker a moment before the measured end is not a place to go either`() {
+        val marked = chapters + Chapter(id = 3, start = 300.0, end = 300.02)
+        assertEquals(-1, nextChapterTarget(marked, 250.seconds, 300.02.seconds))
+    }
+
+    @Test
+    fun `a short last chapter with something in it can still be reached`() {
+        val short = chapters + Chapter(id = 3, start = 300.0, end = 301.5)
+        assertEquals(3, nextChapterTarget(short, 250.seconds, 301.5.seconds))
+    }
+
+    @Test
+    fun `chapters that arrive with a late session are taken in order, once, for the same playback`() {
+        val late = chapters.reversed()
+        assertEquals(chapters, lateSessionChapters(emptyList(), late, stillCurrent = true))
+        assertEquals(null, lateSessionChapters(emptyList(), late, stillCurrent = false))
+        assertEquals(null, lateSessionChapters(chapters, late, stillCurrent = true))
+        assertEquals(null, lateSessionChapters(emptyList(), emptyList(), stillCurrent = true))
+    }
+
+    @Test
     fun `a gap between chapters goes to the chapter after the gap`() {
         val gapped = listOf(Chapter(id = 0, start = 0.0, end = 10.0), Chapter(id = 1, start = 20.0, end = 30.0))
         assertEquals(1, nextChapterTarget(gapped, 15.seconds, 30.seconds))

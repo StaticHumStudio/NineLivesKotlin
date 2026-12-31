@@ -31,7 +31,13 @@ import com.ninelivesaudio.app.service.download.estimateTotalBytes
 import com.ninelivesaudio.app.service.download.finishInOwnerScope
 import com.ninelivesaudio.app.service.download.pauseOnceEngineIsOff
 import com.ninelivesaudio.app.service.download.DownloadSlotStore
+import com.ninelivesaudio.app.service.download.DownloadTap
 import com.ninelivesaudio.app.service.download.ResumeDecision
+import com.ninelivesaudio.app.service.download.duplicateRows
+import com.ninelivesaudio.app.service.download.isDownloadable
+import com.ninelivesaudio.app.service.download.isWaitingForWifi
+import com.ninelivesaudio.app.service.download.planDownloadTap
+import com.ninelivesaudio.app.service.download.slotLosers
 import com.ninelivesaudio.app.service.download.decideResume
 import com.ninelivesaudio.app.service.download.selectNextDownload
 import com.ninelivesaudio.app.service.download.drainRequest
@@ -106,8 +112,10 @@ class DownloadManager @Inject constructor(
      *
      * Cancel, delete and pause hold it from the row read through the engine
      * stop, the write and any file deletion. Resume holds it across its
-     * read, its write and the drain start. Promotion in [queueDownload] holds it
-     * for the write that makes a row pickable, and every drain start goes through
+     * read, its write and the drain start. [queueDownload] holds it while it
+     * looks at the book's rows and claims, resumes or returns one, so two taps
+     * never make two rows, and again for the write that makes a row pickable.
+     * Every drain start goes through
      * [enqueueDrain], which takes it too. Without it a resume could read a
      * Paused row, lose the race to cancel, write the row back and start the
      * engine, and cleanup would then delete files the resumed engine reuses.
@@ -447,6 +455,9 @@ class DownloadManager @Inject constructor(
      */
     sealed interface QueueResult {
         /**
+         * The book has a download: a new row, its paused or failed row queued
+         * again, or the one it already had, whose status [item] carries.
+         *
          * [waitingForWifi] is true when Wi-Fi only holds it back right now, so
          * the caller can say so instead of showing a download that never moves.
          */
@@ -469,9 +480,12 @@ class DownloadManager @Inject constructor(
     }
 
     /**
-     * Queue an audiobook for download.
-     * Creates a DownloadItem, persists it Queued, and ensures the drain worker
-     * is running so it gets picked up.
+     * Queue an audiobook for download, and ensure the drain worker is running
+     * so it gets picked up.
+     *
+     * A book has one row. A paused or failed one is queued again, and one that
+     * is already waiting, running or finished is returned as it is. Only a book
+     * without a usable row gets a new one. See [planDownloadTap].
      *
      * Scanned-local books carry a synthetic id the server doesn't know, so they
      * are short-circuited here (returns null) rather than attempting a fetch
@@ -489,31 +503,19 @@ class DownloadManager @Inject constructor(
         if (remoteAccess is RemoteMediaAccessDecision.Blocked) {
             return QueueResult.ServerUnavailable(remoteAccess.message)
         }
-        val downloadId = UUID.randomUUID().toString()
 
         // Claim the slot BEFORE the network round trip. fetchFullBookDetails can
         // take seconds, and an unclaimed window that long is one a second queue
-        // attempt walks straight through.
-        var blockedBy: String? = null
-        val claimed = slotMutex.withLock {
-            if (!slotStore.canClaim(audioBook.id)) {
-                blockedBy = slotStore.currentWinner()
-                return@withLock false
-            }
-
-            downloadItemDao.upsert(
-                DownloadItem(
-                    id = downloadId,
-                    audioBookId = audioBook.id,
-                    title = audioBook.title,
-                    status = DownloadStatus.Preparing,
-                    startedAt = System.currentTimeMillis(),
-                ).toEntity()
-            )
-            if (slotStore.slotApplies) slotStore.persistedWinner = audioBook.id
-            true
+        // attempt walks straight through. A second tap for this book finds the
+        // Preparing row and gets that one back.
+        //
+        // NonCancellable, so leaving the page cannot land between a row write
+        // and the drain start or the cleanup below.
+        val opened = withContext(NonCancellable) { rowMutex.withLock { openRowHoldingRowLock(audioBook) } }
+        val (downloadId, previous) = when (opened) {
+            is OpenedRow.Settled -> return opened.result
+            is OpenedRow.Claimed -> opened
         }
-        if (!claimed) return QueueResult.BlockedByFreeSlot(blockedBy)
 
         // Everything from here to promotion runs with a claim held. An exception
         // or a cancelled coroutine in that window would otherwise strand a
@@ -580,9 +582,9 @@ class DownloadManager @Inject constructor(
                     val stillTheWinner = slotStore.canClaim(audioBook.id)
 
                     if (!rowStillOurs || !stillTheWinner) {
-                        // Failed promotion deletes its own row rather than leaving an
+                        // Failed promotion undoes its own claim rather than leaving an
                         // orphan occupying the slot forever.
-                        if (existing != null) downloadItemDao.deleteById(downloadId)
+                        if (existing != null) undoClaim(downloadId, previous)
                         return@withLock false
                     }
                     downloadItemDao.upsert(downloadItem.toEntity())
@@ -595,10 +597,7 @@ class DownloadManager @Inject constructor(
             // Respect a paused queue: the book waits until the user resumes.
             if (!downloadsPaused) enqueueDrain(replace = false)
 
-            return QueueResult.Queued(
-                item = downloadItem,
-                waitingForWifi = wifiOnly && connectivityMonitor.isMetered.value,
-            )
+            return queued(downloadItem)
 
         } finally {
             // NonCancellable is load-bearing. This whole function runs in the
@@ -608,23 +607,100 @@ class DownloadManager @Inject constructor(
             // Preparing row is never deleted... which silently consumes the free
             // tier's only download slot until the next cold start. A cleanup
             // path that is itself cancellable is not a cleanup path.
-            if (!claimSettled) withContext(NonCancellable) { releaseClaim(downloadId) }
+            if (!claimSettled) withContext(NonCancellable) { releaseClaim(downloadId, previous) }
         }
     }
 
+    /** How [openRowHoldingRowLock] left the book's row. */
+    private sealed interface OpenedRow {
+        /** Nothing left to do for this tap. */
+        data class Settled(val result: QueueResult) : OpenedRow
+
+        /** A Preparing row holds the slot. [previous] is the stopped row it reused, if any. */
+        data class Claimed(val downloadId: String, val previous: DownloadItem?) : OpenedRow
+    }
+
+    /** Return, resume or claim the one row [audioBook] has. See [planDownloadTap]. Caller holds [rowMutex]. */
+    private suspend fun openRowHoldingRowLock(audioBook: AudioBook): OpenedRow {
+        val rows = downloadItemDao.getAllByAudioBookId(audioBook.id).map { it.toDomain() }
+        val stored = audioBookDao.getById(audioBook.id)
+        val tap = planDownloadTap(
+            rows = rows,
+            engineDownloadId = ownership.engineDownloadId,
+            bookIsDownloaded = stored?.isDownloaded == 1 && !stored.localPath.isNullOrEmpty(),
+        )
+        return when (tap) {
+            is DownloadTap.Existing -> {
+                dropDuplicateRows(rows, keptId = tap.row.id)
+                OpenedRow.Settled(queued(tap.row))
+            }
+            is DownloadTap.Resume -> {
+                if (requeueHoldingRowLock(tap.row) == ResumeDecision.BLOCKED_BY_FREE_SLOT) {
+                    return OpenedRow.Settled(QueueResult.BlockedByFreeSlot(slotStore.persistedWinner))
+                }
+                dropDuplicateRows(rows, keptId = tap.row.id)
+                OpenedRow.Settled(queued(tap.row.copy(status = DownloadStatus.Queued)))
+            }
+            is DownloadTap.Claim -> {
+                val downloadId = tap.previous?.id ?: UUID.randomUUID().toString()
+                slotMutex.withLock {
+                    if (!slotStore.canClaim(audioBook.id)) {
+                        return OpenedRow.Settled(QueueResult.BlockedByFreeSlot(slotStore.currentWinner()))
+                    }
+                    downloadItemDao.upsert(
+                        DownloadItem(
+                            id = downloadId,
+                            audioBookId = audioBook.id,
+                            title = audioBook.title,
+                            status = DownloadStatus.Preparing,
+                            startedAt = System.currentTimeMillis(),
+                        ).toEntity()
+                    )
+                    if (slotStore.slotApplies) slotStore.persistedWinner = audioBook.id
+                }
+                dropDuplicateRows(rows, keptId = downloadId)
+                OpenedRow.Claimed(downloadId, tap.previous)
+            }
+        }
+    }
+
+    private fun queued(item: DownloadItem) = QueueResult.Queued(
+        item = item,
+        waitingForWifi = isWaitingForWifi(
+            status = item.status,
+            wifiOnly = wifiOnly,
+            metered = connectivityMonitor.isMetered.value,
+            overridden = item.id in _meteredOverrides.value,
+        ),
+    )
+
+    /** Drop what older versions left behind for a book besides [keptId]. Rows only, never files. */
+    private suspend fun dropDuplicateRows(rows: List<DownloadItem>, keptId: String) {
+        duplicateRows(rows, keptId).forEach {
+            downloadItemDao.deleteById(it.id)
+            dropMeteredOverride(it.id)
+        }
+    }
+
+    /** Take a claim back: the row it reused returns as it was, a new one goes. */
+    private suspend fun undoClaim(downloadId: String, previous: DownloadItem?) {
+        if (previous != null) downloadItemDao.upsert(previous.toEntity()) else downloadItemDao.deleteById(downloadId)
+    }
+
     /**
-     * Drop a provisional claim that never became a download.
+     * Drop a provisional claim that never became a download. A stopped row it
+     * reused ([previous]) comes back.
      *
-     * Only deletes a row still sitting in Preparing, so it can never remove a
+     * Only touches a row still sitting in Preparing, so it can never remove a
      * promoted download or a claim that has since been reused. Frees, recomputes
      * and persists in one critical section.
      */
-    private suspend fun releaseClaim(downloadId: String) {
+    private suspend fun releaseClaim(downloadId: String, previous: DownloadItem?) {
         slotMutex.withLock {
             val existing = downloadItemDao.getById(downloadId) ?: return@withLock
             if (existing.status != DownloadStatus.Preparing.ordinal) return@withLock
 
-            downloadItemDao.deleteById(downloadId)
+            undoClaim(downloadId, previous)
             if (slotStore.slotApplies) slotStore.resolveAndPersistWinner()
         }
     }
@@ -650,15 +726,16 @@ class DownloadManager @Inject constructor(
     /**
      * Re-resolve the slot after entitlement drops, and stand down the losers.
      *
-     * The winner and the losers (Downloading rows of other books) are read
-     * first. Each loser is then paused the way a tap pauses it (see
-     * [pauseOnceEngineIsOff]): the engine on it is stopped, and the row is
+     * The winner and the losers (Queued and Downloading rows of other books,
+     * see [slotLosers]) are read first. Each loser is then paused the way a tap
+     * pauses it (see [pauseOnceEngineIsOff]): the engine on it is stopped, and the row is
      * written under the ownership lock once the stop is done. DownloadEngine
      * records progress only while its row is still Downloading, so even an
      * engine whose stop timed out never puts a paused loser back.
      *
-     * Only a loser still Downloading after the stop is paused. One that
-     * finished or failed meanwhile keeps that state, as before.
+     * Only a loser still in the queue after the stop is paused. One that
+     * finished or failed meanwhile keeps that state, as before. A loser that
+     * was only waiting is paused without stopping the winner's engine.
      *
      * Losers are PAUSED, never deleted. Files stay, streaming keeps working, and
      * deleting down to one book stays the user's call.
@@ -666,7 +743,7 @@ class DownloadManager @Inject constructor(
     suspend fun resolveSlotAfterEntitlementDrop() {
         if (!slotStore.slotApplies) return
 
-        // Nothing downloading that should not be means nothing to stand down.
+        // Nothing in the queue that should not be means nothing to stand down.
         // This early return is what makes the whole function safe to call at
         // cold start as well as on a transition: a free install emits its state
         // on every launch, and cancelling a healthy drain each time would be
@@ -675,9 +752,7 @@ class DownloadManager @Inject constructor(
         // transitions-only collector would miss.
         val losers = slotMutex.withLock {
             val winner = slotStore.resolveAndPersistWinner()
-            downloadItemDao.getAll().filter {
-                it.status == DownloadStatus.Downloading.ordinal && it.audioBookId != winner
-            }
+            slotLosers(downloadItemDao.getAll().map { it.toDomain() }, winner)
         }
         if (losers.isEmpty()) return
 
@@ -693,7 +768,7 @@ class DownloadManager @Inject constructor(
                     stopEngine = { stopDrainAndAwait() },
                     readRow = {
                         downloadItemDao.getById(loser.id)?.toDomain()
-                            ?.takeIf { it.status == DownloadStatus.Downloading }
+                            ?.takeIf { isDownloadable(it.status) }
                     },
                     readBook = { audioBookDao.getById(it)?.toDomain() },
                     writeRow = { downloadItemDao.upsert(it.toEntity()) },
@@ -794,27 +869,34 @@ class DownloadManager @Inject constructor(
         // either sees the Queued row or deletes it before this reads it.
         rowMutex.withLock {
             val entity = downloadItemDao.getById(downloadId) ?: return ResumeResult.NOT_RESUMABLE
-            liftPauseIfNothingLeft()
-            val decision = slotMutex.withLock {
-                val decided = decideResume(entity.toDomain().status) {
-                    slotStore.canClaim(entity.audioBookId)
-                }
-                if (decided == ResumeDecision.REQUEUE) {
-                    // Reset to Queued. The engine skips already-finished files on re-run.
-                    downloadItemDao.upsert(entity.copy(status = DownloadStatus.Queued.ordinal))
-                    if (slotStore.slotApplies) slotStore.persistedWinner = entity.audioBookId
-                }
-                decided
-            }
-            return when (decision) {
-                ResumeDecision.REQUEUE -> {
-                    if (!downloadsPaused) enqueueDrainHoldingRowLock(replace = false)
-                    ResumeResult.RESUMED
-                }
+            return when (requeueHoldingRowLock(entity.toDomain())) {
+                ResumeDecision.REQUEUE -> ResumeResult.RESUMED
                 ResumeDecision.BLOCKED_BY_FREE_SLOT -> ResumeResult.BLOCKED_BY_FREE_SLOT
                 ResumeDecision.IGNORE -> ResumeResult.NOT_RESUMABLE
             }
         }
+    }
+
+    /**
+     * Queue a paused or failed [row] again and start the drain, unless the
+     * free slot refuses it. The one path behind a Resume tap in Downloads and
+     * a Download tap on the book's page. Caller holds [rowMutex].
+     */
+    private suspend fun requeueHoldingRowLock(row: DownloadItem): ResumeDecision {
+        // Judged before this book joins the queue: a pause that still holds
+        // another book stays, a leftover one must not trap this.
+        liftPauseIfNothingLeft()
+        val decision = slotMutex.withLock {
+            val decided = decideResume(row.status) { slotStore.canClaim(row.audioBookId) }
+            if (decided == ResumeDecision.REQUEUE) {
+                // Reset to Queued. The engine skips already-finished files on re-run.
+                downloadItemDao.upsert(row.copy(status = DownloadStatus.Queued).toEntity())
+                if (slotStore.slotApplies) slotStore.persistedWinner = row.audioBookId
+            }
+            decided
+        }
+        if (decision == ResumeDecision.REQUEUE && !downloadsPaused) enqueueDrainHoldingRowLock(replace = false)
+        return decision
     }
 
     /** Pause the whole download queue: stop the drain and show a Resume notification. */
@@ -931,23 +1013,27 @@ class DownloadManager @Inject constructor(
             ownership.actOnceEngineIsOff(
                 audioBookId = audioBookId,
                 rowIsDownloading = {
-                    downloadItemDao.getByAudioBookId(audioBookId)?.status == DownloadStatus.Downloading.ordinal
+                    downloadItemDao.getAllByAudioBookId(audioBookId)
+                        .any { it.status == DownloadStatus.Downloading.ordinal }
                 },
                 stopEngine = { stopDrainAndAwait() },
             ) { stop ->
-                removed = deleteDownloadedFilesAndRows(audioBookId, downloadItemDao.getByAudioBookId(audioBookId)?.id)
+                removed = deleteDownloadedFilesAndRows(audioBookId)
                 stop.wasDownloading
             }.also { liftPauseIfNothingLeft() }
         }
         if (wasDownloading) {
             // Restart the drain for whatever else is queued.
             enqueueDrain(replace = true)
+        } else if (filterToSlotWinner(downloadItemDao.getDownloadable().map { it.toDomain() }).isNotEmpty()) {
+            // A running drain carries on. This is for a book left waiting with none.
+            enqueueDrain(replace = false)
         }
         if (removed) _downloadRemoved.tryEmit(audioBookId)
         return removed
     }
 
-    private suspend fun deleteDownloadedFilesAndRows(audioBookId: String, downloadId: String?): Boolean {
+    private suspend fun deleteDownloadedFilesAndRows(audioBookId: String): Boolean {
         // Read the book only now, after any engine on it has stopped, so a
         // completion that landed during the stop is the state being undone.
         // Use the actual localPath stored on the audiobook — this matches the path
@@ -967,10 +1053,10 @@ class DownloadManager @Inject constructor(
             // since the read above stays (#85).
             audioBookDao.clearLocalCopy(audioBookId)
         }
-        if (downloadId != null) {
-            downloadItemDao.deleteById(downloadId)
-            dropMeteredOverride(downloadId)
-        }
+        // Every row, or a duplicate from an older version stays as a ghost.
+        val downloadIds = downloadItemDao.getAllByAudioBookId(audioBookId).map { it.id }
+        downloadItemDao.deleteAllByAudioBookId(audioBookId)
+        writeOverrides(_meteredOverrides.value - downloadIds.toSet())
         return true
     }
 
@@ -1003,8 +1089,8 @@ class DownloadManager @Inject constructor(
 
     /** Check if a book is downloaded. */
     suspend fun isBookDownloaded(audioBookId: String): Boolean {
-        val entity = downloadItemDao.getByAudioBookId(audioBookId)
-        return entity?.status == DownloadStatus.Completed.ordinal
+        return downloadItemDao.getAllByAudioBookId(audioBookId)
+            .any { it.status == DownloadStatus.Completed.ordinal }
     }
 
     // ─── Worker callbacks ──────────────────────────────────────────────────

@@ -5,6 +5,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.ninelivesaudio.app.data.local.converter.toDomain
 import com.ninelivesaudio.app.data.local.entity.AudioBookEntity
+import com.ninelivesaudio.app.data.local.entity.DownloadItemEntity
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -120,5 +121,20 @@ class DownloadRowWritesInstrumentedTest {
 
         assertEquals(0, dao.observeIsDownloaded("A").first())
         assertNull(dao.observeIsDownloaded("missing").first())
+    }
+
+    /** Older versions could leave two rows for one book, and a delete took only one of them. */
+    @Test
+    fun aBooksDuplicateRowsAreReadAndDeletedTogether() = runBlocking {
+        val dao = database.downloadItemDao()
+        dao.upsert(DownloadItemEntity(id = "old", audioBookId = "A", title = "T", status = 2))
+        dao.upsert(DownloadItemEntity(id = "new", audioBookId = "A", title = "T", status = 3))
+        dao.upsert(DownloadItemEntity(id = "other", audioBookId = "B", title = "T", status = 0))
+
+        assertEquals(setOf("old", "new"), dao.getAllByAudioBookId("A").map { it.id }.toSet())
+
+        dao.deleteAllByAudioBookId("A")
+
+        assertEquals(listOf("other"), dao.getAll().map { it.id })
     }
 }

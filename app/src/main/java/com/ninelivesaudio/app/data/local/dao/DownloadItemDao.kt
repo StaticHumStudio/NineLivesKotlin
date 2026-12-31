@@ -21,14 +21,19 @@ interface DownloadItemDao {
     @Query("SELECT * FROM DownloadItems WHERE Id = :id")
     suspend fun getById(id: String): DownloadItemEntity?
 
+    /** Every row for one book. Installs upgraded from older versions can hold more than one. */
     @Query("SELECT * FROM DownloadItems WHERE AudioBookId = :audioBookId")
-    suspend fun getByAudioBookId(audioBookId: String): DownloadItemEntity?
+    suspend fun getAllByAudioBookId(audioBookId: String): List<DownloadItemEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(downloadItem: DownloadItemEntity)
 
     @Query("DELETE FROM DownloadItems WHERE Id = :id")
     suspend fun deleteById(id: String)
+
+    /** Drop every row for one book, duplicates included. */
+    @Query("DELETE FROM DownloadItems WHERE AudioBookId = :audioBookId")
+    suspend fun deleteAllByAudioBookId(audioBookId: String)
 
     @Query("DELETE FROM DownloadItems")
     suspend fun deleteAll()

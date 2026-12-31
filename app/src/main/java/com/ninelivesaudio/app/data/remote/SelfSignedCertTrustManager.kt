@@ -204,7 +204,13 @@ internal class TofuServerTrust(
 
         val leafCert = chain.first()
         val fingerprint = leafCert.sha256Fingerprint()
-        val trusted = trustedFingerprint(configuredHost)
+        val trusted = try {
+            trustedFingerprint(configuredHost)
+        } catch (e: Exception) {
+            // Unreadable is not "none saved". Taking it for first contact
+            // would accept any certificate.
+            throw CertificateException("Trusted fingerprint for $configuredHost could not be read", e)
+        }
 
         if (trusted == null) {
             // First-time connection: accept here. Enrollment happens in verify()
@@ -241,10 +247,13 @@ internal class TofuServerTrust(
             // verified session (rather than a shared field set during
             // checkServerTrusted) ties it to this exact handshake and hostname,
             // so concurrent first-time handshakes can't enroll each other's cert.
-            // Wrapped separately so an enrollment hiccup never blocks a valid connection.
+            // The read stays outside the inner try: a stored fingerprint that
+            // cannot be read refuses the connection. Only the enrollment is
+            // wrapped, so a failed save never blocks a valid connection.
+            val normalizedHost = configuredHost?.lowercase()
+            val firstContact = !normalizedHost.isNullOrEmpty() && trustedFingerprint(normalizedHost) == null
             try {
-                val normalizedHost = configuredHost?.lowercase()
-                if (!normalizedHost.isNullOrEmpty() && trustedFingerprint(normalizedHost) == null) {
+                if (firstContact) {
                     val leaf = session.peerCertificates.firstOrNull() as? X509Certificate
                     if (leaf != null) {
                         saveFingerprint(normalizedHost, leaf.sha256Fingerprint())

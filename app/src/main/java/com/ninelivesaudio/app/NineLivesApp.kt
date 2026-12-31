@@ -15,6 +15,7 @@ import com.ninelivesaudio.app.entitlement.BillingManager
 import com.ninelivesaudio.app.entitlement.EntitlementRepository
 import com.ninelivesaudio.app.service.DownloadManager
 import com.ninelivesaudio.app.service.PlaybackManager
+import com.ninelivesaudio.app.service.PlaybackState
 import com.ninelivesaudio.app.service.ConnectivityMonitor
 import com.ninelivesaudio.app.service.SettingsManager
 import com.ninelivesaudio.app.service.SyncManager
@@ -24,8 +25,10 @@ import dagger.hilt.android.HiltAndroidApp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
@@ -191,35 +194,11 @@ class NineLivesApp : Application(), ImageLoaderFactory {
             // Resume control, so put the control back.
             downloadManager.restorePausedNotificationIfNeeded()
 
-            settingsManager.loadSettings()
-            // Older builds healed Local mode by copying selectedLocalLibraryId
-            // into selectedLibraryId. That destroyed the independent server
-            // selection on existing installs. Repair only values that still
-            // resolve to a known Local row, preserving valid and temporarily
-            // uncached Audiobookshelf selections.
-            val loadedSettings = settingsManager.currentSettings
-            val repairedSettings = repairedLibrarySelections(
-                settings = loadedSettings,
-                libraries = libraryRepository.getAll(),
+            startUpOnceSettingsAreReadable(
+                loadSettings = { settingsManager.loadSettings() },
+                storageUnavailable = settingsManager.storageUnavailable,
+                bringUp = ::bringUpAfterSettings,
             )
-            // Never repair on top of a degraded load: currentSettings would be
-            // in-memory defaults, and saving a "repair" of those could replace
-            // the real settings still sitting on disk.
-            if (repairedSettings != loadedSettings && !settingsManager.storageUnavailable.value) {
-                settingsManager.updateSettings { keepingLatestPlaybackSpeed(repairedSettings, it) }
-            }
-            apiService.initializeFromSettings()
-            // serverUrl + token are now loaded, so it is safe to probe the
-            // server and start syncing.
-            connectivityMonitor.startMonitoring()
-            // Downloads Android stopped in the background pick up again when
-            // the app is open and the server answers.
-            appScope.launch { downloadManager.restartQueueOnAppOpen() }
-            playbackManager.restoreCurrentItem()
-            syncManager.start()
-            // Widgets redraw on the app's own events from here on. Skipped
-            // while the widgets are switched off for a release.
-            if (BuildConfig.WIDGETS_ENABLED) widgetRefresher.start(appScope)
         }
 
         // Re-resolve the download slot whenever entitlement is or becomes free.
@@ -242,6 +221,41 @@ class NineLivesApp : Application(), ImageLoaderFactory {
                     playbackManager.applyEntitlementToActivePlayback()
                 }
         }
+    }
+
+    /** Everything that needs the saved settings, in order. Runs once per process, see [startUpOnceSettingsAreReadable]. */
+    private suspend fun bringUpAfterSettings() {
+        // Older builds healed Local mode by copying selectedLocalLibraryId
+        // into selectedLibraryId. That destroyed the independent server
+        // selection on existing installs. Repair only values that still
+        // resolve to a known Local row, preserving valid and temporarily
+        // uncached Audiobookshelf selections.
+        val loadedSettings = settingsManager.currentSettings
+        val repairedSettings = repairedLibrarySelections(
+            settings = loadedSettings,
+            libraries = libraryRepository.getAll(),
+        )
+        // Only ever reached with settings really read from disk, so this never
+        // saves a "repair" of in-memory defaults over the real ones.
+        if (repairedSettings != loadedSettings) {
+            settingsManager.updateSettings { keepingLatestPlaybackSpeed(repairedSettings, it) }
+        }
+        apiService.initializeFromSettings()
+        // serverUrl + token are now loaded, so it is safe to probe the
+        // server and start syncing.
+        connectivityMonitor.startMonitoring()
+        // Downloads Android stopped in the background pick up again when
+        // the app is open and the server answers.
+        appScope.launch { downloadManager.restartQueueOnAppOpen() }
+        // After an outage this can run long after launch, with a book already
+        // loaded from Android Auto. That one stays.
+        if (shouldRestoreAtStartup(playbackManager.currentBook.value != null, playbackManager.playbackState.value)) {
+            playbackManager.restoreCurrentItem()
+        }
+        syncManager.start()
+        // Widgets redraw on the app's own events from here on. Skipped
+        // while the widgets are switched off for a release.
+        if (BuildConfig.WIDGETS_ENABLED) widgetRefresher.start(appScope)
     }
 
     override fun onTerminate() {
@@ -272,3 +286,25 @@ class NineLivesApp : Application(), ImageLoaderFactory {
             .build()
     }
 }
+
+/**
+ * Loads settings, then runs [bringUp] once they could really be read.
+ *
+ * Normally that is right away. While storage is unavailable the app shows its
+ * error screen and this waits. Whoever gets the settings loaded in the end (the
+ * Retry button, Android Auto, a download worker) ends the wait, and because it
+ * is one straight line, [bringUp] can never run twice.
+ */
+internal suspend fun startUpOnceSettingsAreReadable(
+    loadSettings: suspend () -> Unit,
+    storageUnavailable: Flow<Boolean>,
+    bringUp: suspend () -> Unit,
+) {
+    loadSettings()
+    storageUnavailable.first { unavailable -> !unavailable }
+    bringUp()
+}
+
+/** Startup puts the last book back only when nothing is loaded or loading. */
+internal fun shouldRestoreAtStartup(hasBook: Boolean, playbackState: PlaybackState): Boolean =
+    !hasBook && playbackState == PlaybackState.STOPPED

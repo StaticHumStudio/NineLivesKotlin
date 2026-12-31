@@ -20,7 +20,12 @@ data class LoginResponse(
 data class ApiUser(
     val id: String? = null,
     val username: String? = null,
+    /** Never expires. Every server before 3.0 sends it, 3.0 does not. */
     val token: String? = null,
+    /** Audiobookshelf 2.26 and later. */
+    val accessToken: String? = null,
+    /** Audiobookshelf 2.26 and later, only when the request asked for it. */
+    val refreshToken: String? = null,
 )
 
 // ─── Libraries ───────────────────────────────────────────────────────────
@@ -239,6 +244,8 @@ data class LocalSessionResult(
     val id: String = "",
     val success: Boolean = false,
     val progressSynced: Boolean = false,
+    /** 403 when the user may not have the session's book. Missing when the book is gone. */
+    val statusCode: Int? = null,
     val error: String? = null,
 )
 

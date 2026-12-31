@@ -359,6 +359,8 @@ class LibraryViewModel @Inject constructor(
         val lastSyncResult: SyncResult? = null,
         val lastSyncSequence: Long? = null,
         val lastSyncFailedLibraryIds: List<String>? = null,
+        /** The last sync failed because the server no longer takes the sign-in. */
+        val signInRefused: Boolean = false,
         // The SELECTED library's own most recent direct-fetch outcome, kept
         // separate from lastSyncResult (the whole-account aggregate) so an
         // unrelated library's failure can't classify this one's shelf as
@@ -504,6 +506,7 @@ class LibraryViewModel @Inject constructor(
                             lastSyncResult = record?.result,
                             lastSyncSequence = record?.outcomeSequence,
                             lastSyncFailedLibraryIds = record?.failedLibraryIds,
+                            signInRefused = syncFailedOnSignIn(record?.failure),
                         )
                     }
                     // A background sync (reconnect or periodic) wrote new rows.
@@ -877,6 +880,7 @@ class LibraryViewModel @Inject constructor(
                 lastSyncResult = currentRecord?.result,
                 lastSyncSequence = currentRecord?.outcomeSequence,
                 lastSyncFailedLibraryIds = currentRecord?.failedLibraryIds,
+                signInRefused = syncFailedOnSignIn(currentRecord?.failure),
             )
             if (selectedLibraryFetchResult != null &&
                 current.selectedLibraryFetchResult == selectedLibraryFetchResult

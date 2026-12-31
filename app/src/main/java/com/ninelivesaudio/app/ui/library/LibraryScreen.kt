@@ -233,6 +233,7 @@ fun LibraryScreen(
                     shelfDecision is LibraryShelfDecision.LoadFailed && uiState.filteredBooks.isEmpty() -> {
                         LibraryLoadFailedState(
                             result = shelfDecision.result,
+                            signInRefused = uiState.signInRefused,
                             onRetry = viewModel::refresh,
                         )
                     }
@@ -243,6 +244,7 @@ fun LibraryScreen(
                                 ?.let { warning ->
                                     @Composable {
                                         SyncWarningBanner(
+                                            signInRefused = uiState.signInRefused,
                                             result = warning,
                                             onRetry = viewModel::refresh,
                                             showingSavedBooks = false,
@@ -290,6 +292,7 @@ fun LibraryScreen(
                                 syncWarning?.let { warning ->
                                     item(key = "sync-warning") {
                                         SyncWarningBanner(
+                                            signInRefused = uiState.signInRefused,
                                             result = warning,
                                             onRetry = viewModel::refresh,
                                         )
@@ -1108,9 +1111,10 @@ private fun LoadingState() {
 @Composable
 private fun LibraryLoadFailedState(
     result: SyncResult,
+    signInRefused: Boolean,
     onRetry: () -> Unit,
 ) {
-    val message = when (result) {
+    val message = if (signInRefused) SIGN_IN_REFUSED else when (result) {
         SyncResult.PARTIAL -> "The last sync was incomplete. Try again to load the full library."
         SyncResult.FAILED -> "The last sync failed. Check your connection and try again."
         SyncResult.SUCCESS -> "Try again to load your library."
@@ -1146,11 +1150,12 @@ private fun LibraryLoadFailedState(
 @Composable
 private fun SyncWarningBanner(
     result: SyncResult,
+    signInRefused: Boolean,
     onRetry: () -> Unit,
     modifier: Modifier = Modifier,
     showingSavedBooks: Boolean = true,
 ) {
-    val message = syncWarningMessage(result, showingSavedBooks) ?: return
+    val message = syncWarningMessage(result, showingSavedBooks, signInRefused) ?: return
     Surface(
         modifier = modifier.fillMaxWidth(),
         color = NineLivesTheme.colors.archiveVoidSurface,
@@ -1273,12 +1278,26 @@ private fun EmptyState(uiState: LibraryViewModel.UiState) {
     }
 }
 
+private const val SIGN_IN_REFUSED = "Your sign in has expired. Sign in again in Settings."
+
+/**
+ * Whether a sync's recorded failure is the server refusing the sign-in, which
+ * no retry or better connection fixes. A server moving to Audiobookshelf 3.0
+ * does this once to every password sign-in made on 2.x with an older app.
+ */
+internal fun syncFailedOnSignIn(failure: String?): Boolean =
+    failure != null && Regex("""\bHTTP 401\b""").containsMatchIn(failure)
+
 /**
  * Banner copy for a degraded sync. The "showing saved books" half is only
  * true when the shelf below actually has books on it.
  */
-internal fun syncWarningMessage(result: SyncResult, showingSavedBooks: Boolean): String? {
-    val lead = when (result) {
+internal fun syncWarningMessage(
+    result: SyncResult,
+    showingSavedBooks: Boolean,
+    signInRefused: Boolean = false,
+): String? {
+    val lead = if (signInRefused && result != SyncResult.SUCCESS) SIGN_IN_REFUSED else when (result) {
         SyncResult.PARTIAL -> "Last sync was incomplete."
         SyncResult.FAILED -> "Last sync failed."
         SyncResult.SUCCESS -> return null

@@ -286,6 +286,9 @@ class ProgressRepository @Inject constructor(
     // progress is gone with them, which is not a reset (#118).
     private val goneFromServer: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
+    // Books the server refused this user's listening for.
+    private val refusedDeliveries = RefusedDeliveries()
+
     /** The server said this book no longer exists. */
     fun serverSaidGone(itemId: String): Boolean = itemId in goneFromServer
 
@@ -888,6 +891,11 @@ class ProgressRepository @Inject constructor(
 
         return when (outcome) {
             LocalSessionSync.Unavailable -> ItemDelivery.UNAVAILABLE
+            LocalSessionSync.Refused -> {
+                Log.w(TAG, "Keeping unsynced progress for $itemId: the server refused it for this user")
+                refusedDeliveries.refused(owner, itemId, SystemClock.elapsedRealtime())
+                ItemDelivery.UNAVAILABLE
+            }
             LocalSessionSync.ItemGone -> {
                 Log.w(TAG, "Dropping unsynced progress for $itemId: the server no longer has this book")
                 goneFromServer.add(itemId)
@@ -902,6 +910,7 @@ class ProgressRepository @Inject constructor(
                 ItemDelivery.ITEM_GONE
             }
             is LocalSessionSync.Delivered -> {
+                refusedDeliveries.taken(owner, itemId)
                 val storedIds = stored.map { it.id }.toSet()
                 withContext(NonCancellable) {
                     plan.sessions.filter { it.id in storedIds }.forEach { sent ->
@@ -1004,6 +1013,11 @@ class ProgressRepository @Inject constructor(
         for (itemId in itemIds) {
             // It may have started playing since the list was read.
             if (itemId == liveSessionItemId()) continue
+            // Refused not long ago. Opening the book still asks at once.
+            if (!refusedDeliveries.mayTry(owner, itemId, SystemClock.elapsedRealtime())) {
+                allSuccess = false
+                continue
+            }
             pendingProgressQueueOwner.withItemLock(itemId) {
                 val saved = playbackProgressDao.getByAudioBookId(itemId)
                 val durationHint = pendingProgressDao.getForItemForUser(itemId, owner).maxByOrNull { it.id }?.duration
@@ -1043,6 +1057,32 @@ class ProgressRepository @Inject constructor(
 }
 
 /**
+ * Books whose listening the server refused because the user has no access to
+ * them. The listening stays queued, since access can come back, and a flush
+ * offers it again at most once per [REFUSED_DELIVERY_PAUSE_MS] instead of on
+ * every check. Kept in memory, so a restart asks again. Per user, so another
+ * account's refusal holds nothing back.
+ */
+internal class RefusedDeliveries {
+    private val refusedAt = java.util.concurrent.ConcurrentHashMap<Pair<String, String>, Long>()
+
+    fun refused(owner: String, itemId: String, nowMs: Long) {
+        refusedAt[owner to itemId] = nowMs
+    }
+
+    fun taken(owner: String, itemId: String) {
+        refusedAt.remove(owner to itemId)
+    }
+
+    fun mayTry(owner: String, itemId: String, nowMs: Long): Boolean {
+        val at = refusedAt[owner to itemId] ?: return true
+        return nowMs - at >= REFUSED_DELIVERY_PAUSE_MS
+    }
+}
+
+internal const val REFUSED_DELIVERY_PAUSE_MS = 60 * 60_000L
+
+/**
  * The books one flush delivers: every book with queued spots or offline
  * listening, except the one playing with a server session open. That book's
  * session syncs confirm its queued spots as it plays, and a flush in between
@@ -1073,7 +1113,7 @@ internal enum class ItemDelivery {
     /** The server has all of it (whether it took the spot or kept a newer one). */
     DELIVERED,
 
-    /** No answer. Everything stays for the next try. */
+    /** No answer, or a refusal for this user. Everything stays for a later try. */
     UNAVAILABLE,
 
     /** The server no longer has the book. Its unsynced listening was dropped. */

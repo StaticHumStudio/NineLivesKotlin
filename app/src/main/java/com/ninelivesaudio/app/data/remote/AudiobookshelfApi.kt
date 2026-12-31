@@ -14,6 +14,8 @@ interface AudiobookshelfApi {
 
     // ─── Auth ────────────────────────────────────────────────────────────
 
+    /** The header asks 2.26 and later for a refresh token. Older servers ignore it. */
+    @Headers("x-return-tokens: true")
     @POST("login")
     suspend fun login(@Body request: LoginRequest): Response<LoginResponse>
 

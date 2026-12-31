@@ -78,6 +78,15 @@ class ServerProgressReadTest {
         )
     }
 
+    /** Audiobookshelf 3.0 says 403 for a book the user lost access to. It is still there. */
+    @Test
+    fun `a book the user may not have is refused, never gone`() {
+        val refused = result(false, error = "User does not have access to this library item").copy(statusCode = 403)
+        assertEquals(LocalSessionSync.Refused, localSessionSyncOutcome(1, listOf(refused)))
+        assertEquals(LocalSessionSync.Refused, localSessionSyncOutcome(2, listOf(refused, result(true))))
+        assertEquals(LocalSessionSync.Refused, localSessionSyncOutcome(2, listOf(refused, result(false))))
+    }
+
     @Test
     fun `an answer that does not account for every session is no answer`() {
         assertEquals(LocalSessionSync.Unavailable, localSessionSyncOutcome(2, listOf(result(true))))

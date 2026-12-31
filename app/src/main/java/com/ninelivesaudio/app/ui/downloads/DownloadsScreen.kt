@@ -14,6 +14,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -25,6 +28,7 @@ import com.ninelivesaudio.app.ui.components.BookCoverImage
 import com.ninelivesaudio.app.ui.components.THUMBNAIL_COVER_WIDTH_PX
 import com.ninelivesaudio.app.domain.model.DownloadStatus
 import com.ninelivesaudio.app.domain.util.toDisplaySize
+import com.ninelivesaudio.app.service.download.QueuePauseCopy
 import com.ninelivesaudio.app.service.download.WifiOnlyCopy
 
 import com.ninelivesaudio.app.ui.components.ArchiveScreenHeader
@@ -63,6 +67,12 @@ fun DownloadsScreen(
                 contentPadding = PaddingValues(bottom = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                if (uiState.showQueuePaused) {
+                    item {
+                        QueuePausedCard(onResume = viewModel::resumeQueue)
+                    }
+                }
+
                 uiState.notice?.let { message ->
                     item {
                         Text(
@@ -90,6 +100,7 @@ fun DownloadsScreen(
                         ActiveDownloadCard(
                             item = item,
                             waitingForWifi = uiState.waitingForWifi(item.download),
+                            queuePaused = uiState.queuePaused,
                             onUseMobileData = { viewModel.startOnMobileData(item.download.id) },
                             onPause = { viewModel.pauseDownload(item.download.id) },
                             onResume = { viewModel.resumeDownload(item.download.id) },
@@ -143,6 +154,61 @@ private fun SectionHeader(title: String) {
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
+//  Queue Paused Card
+// ═════════════════════════════════════════════════════════════════════════════
+
+/** The whole queue is paused. The notification has a Resume too, but it may be blocked. */
+@Composable
+private fun QueuePausedCard(onResume: () -> Unit) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = NineLivesTheme.colors.archiveVoidSurface,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Icon(
+                Icons.Outlined.PauseCircle,
+                contentDescription = null,
+                tint = NineLivesTheme.colors.archiveWarning,
+                modifier = Modifier.size(24.dp),
+            )
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+            ) {
+                Text(
+                    text = QueuePauseCopy.TITLE,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = NineLivesTheme.colors.archiveTextPrimary,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = QueuePauseCopy.BODY,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = NineLivesTheme.colors.archiveTextSecondary,
+                )
+            }
+            OutlinedButton(
+                onClick = onResume,
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = NineLivesTheme.colors.archiveTextPrimary),
+                border = ButtonDefaults.outlinedButtonBorder(true).copy(
+                    brush = androidx.compose.ui.graphics.SolidColor(NineLivesTheme.colors.goldFilament),
+                ),
+                shape = RoundedCornerShape(12.dp),
+            ) {
+                Text(text = QueuePauseCopy.RESUME, fontWeight = FontWeight.SemiBold)
+            }
+        }
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
 //  Active Download Card
 // ═════════════════════════════════════════════════════════════════════════════
 
@@ -150,6 +216,7 @@ private fun SectionHeader(title: String) {
 private fun ActiveDownloadCard(
     item: DownloadsViewModel.DownloadUiItem,
     waitingForWifi: Boolean,
+    queuePaused: Boolean,
     onUseMobileData: () -> Unit,
     onPause: () -> Unit,
     onResume: () -> Unit,
@@ -209,7 +276,10 @@ private fun ActiveDownloadCard(
                         // "Downloading" with a bar that never moved.
                         val (statusText, statusColor) = when {
                             waitingForWifi -> WifiOnlyCopy.WAITING_STATUS to NineLivesTheme.colors.archiveWarning
-                            download.status == DownloadStatus.Queued -> "Queued" to NineLivesTheme.colors.archiveTextMuted
+                            // The book a queue pause stopped keeps its Downloading row.
+                            download.status == DownloadStatus.Queued ||
+                                (queuePaused && download.status == DownloadStatus.Downloading) ->
+                                "Queued" to NineLivesTheme.colors.archiveTextMuted
                             download.status == DownloadStatus.Downloading -> "Downloading" to NineLivesTheme.colors.goldFilament
                             download.status == DownloadStatus.Paused -> "Paused" to NineLivesTheme.colors.archiveWarning
                             download.status == DownloadStatus.Failed -> "Failed" to NineLivesTheme.colors.archiveError

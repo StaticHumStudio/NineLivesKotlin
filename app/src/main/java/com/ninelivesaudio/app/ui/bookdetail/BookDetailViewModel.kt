@@ -211,13 +211,20 @@ class BookDetailViewModel @Inject constructor(
         val errorMessage: String? = null,
         val downloadState: DownloadButtonState = DownloadButtonState.NONE,
         val downloadProgress: Int = 0, // 0-100
+        /** Whether the user paused the whole download queue. */
+        val queuePaused: Boolean = false,
         val listeningSessions: List<ListeningSession> = emptyList(),
         val isHistoryExpanded: Boolean = false,
         val isHistoryLoading: Boolean = false,
         val historyLoadStatus: HistoryLoadStatus = HistoryLoadStatus.NOT_LOADED,
         val historyMessage: String? = null,
         val coverActions: CoverActions = CoverActions(false, false),
-    )
+    ) {
+        /** True when this book sits in a paused queue, so the page can say why nothing moves. */
+        val waitingInPausedQueue: Boolean
+            get() = queuePaused &&
+                (downloadState == DownloadButtonState.QUEUED || downloadState == DownloadButtonState.DOWNLOADING)
+    }
 
     private val _uiState = MutableStateFlow(UiState())
     val uiState: StateFlow<UiState> = _uiState.asStateFlow()
@@ -233,6 +240,7 @@ class BookDetailViewModel @Inject constructor(
         if (bookId.isNotEmpty()) {
             loadBook()
             observeDownloadState()
+            observeQueuePaused()
             observeDownloadProgress()
         }
     }
@@ -370,6 +378,12 @@ class BookDetailViewModel @Inject constructor(
                         )
                     }
                 }
+        }
+    }
+
+    private fun observeQueuePaused() {
+        viewModelScope.launch {
+            downloadManager.queuePaused.collect { paused -> _uiState.update { it.copy(queuePaused = paused) } }
         }
     }
 

@@ -13,6 +13,7 @@ import com.ninelivesaudio.app.service.ConnectivityMonitor.ConnectionStatus
 import com.ninelivesaudio.app.service.DownloadManager
 import com.ninelivesaudio.app.service.SettingsManager
 import com.ninelivesaudio.app.service.download.isWaitingForWifi
+import com.ninelivesaudio.app.service.download.queuePauseHolds
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
@@ -47,7 +48,13 @@ class DownloadsViewModel @Inject constructor(
         val onMeteredNetwork: Boolean = true,
         /** Downloads the user already sent over mobile data. */
         val meteredOverrides: Set<String> = emptySet(),
+        /** Whether the user paused the whole queue. */
+        val queuePaused: Boolean = false,
     ) {
+        /** The paused notice with Resume shows only while Resume would start something listed. */
+        val showQueuePaused: Boolean
+            get() = queuePaused && queuePauseHolds(activeDownloads.map { it.download })
+
         /** True when Wi-Fi only is what holds [download] back right now. */
         fun waitingForWifi(download: DownloadItem): Boolean = isWaitingForWifi(
             status = download.status,
@@ -175,6 +182,11 @@ class DownloadsViewModel @Inject constructor(
                 _uiState.update { it.copy(meteredOverrides = ids) }
             }
         }
+        viewModelScope.launch {
+            downloadManager.queuePaused.collect { paused ->
+                _uiState.update { it.copy(queuePaused = paused) }
+            }
+        }
     }
 
     // ─── Actions ─────────────────────────────────────────────────────────────
@@ -189,6 +201,13 @@ class DownloadsViewModel @Inject constructor(
         viewModelScope.launch {
             val result = downloadManager.resumeDownload(downloadId)
             _uiState.update { it.copy(notice = resumeNotice(result)) }
+        }
+    }
+
+    /** Start the whole queue again after a pause. */
+    fun resumeQueue() {
+        viewModelScope.launch {
+            downloadManager.resumeQueue()
         }
     }
 

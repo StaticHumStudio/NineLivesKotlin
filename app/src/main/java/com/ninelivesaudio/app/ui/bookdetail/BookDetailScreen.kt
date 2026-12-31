@@ -416,8 +416,10 @@ private fun BookDetailContent(
                         style = MaterialTheme.typography.bodySmall,
                         color = NineLivesTheme.colors.archiveWarning,
                     )
-                    TextButton(onClick = onNavigateToSettings) {
-                        Text("Check connection settings")
+                    if (noticeOffersSettings(message)) {
+                        TextButton(onClick = onNavigateToSettings) {
+                            Text("Check connection settings")
+                        }
                     }
                 }
 

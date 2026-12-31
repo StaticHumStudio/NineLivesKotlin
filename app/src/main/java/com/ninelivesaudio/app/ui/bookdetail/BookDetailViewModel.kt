@@ -24,6 +24,7 @@ import com.ninelivesaudio.app.service.PlaybackEvent
 import com.ninelivesaudio.app.service.PlaybackManager
 import com.ninelivesaudio.app.service.RemoteMediaAccessDecision
 import com.ninelivesaudio.app.service.remoteMediaAccessDecision
+import com.ninelivesaudio.app.service.TRACK_LENGTHS_UNKNOWN_ERROR
 import com.ninelivesaudio.app.service.userMessage
 import com.ninelivesaudio.app.service.SettingsManager
 import com.ninelivesaudio.app.service.download.WifiOnlyCopy
@@ -85,32 +86,36 @@ internal fun downloadButtonState(rowStatus: DownloadStatus?, bookIsDownloaded: B
         DownloadStatus.Cancelled -> BookDetailViewModel.DownloadButtonState.NONE
     }
 
-/** How a Play tap went, and whether the player already told the user why it failed. */
-internal data class HeardLoad(val loaded: Boolean, val reasonShown: Boolean)
+/** How a Play tap went, and the player's own words for why it failed, if it said. */
+internal data class HeardLoad(val loaded: Boolean, val reason: String?)
 
-/**
- * Run [load] while listening to the player's [events], which the app shows as
- * a message on any screen.
- */
+/** Run [load] while listening to the player's [events] for the reason it fails. */
 internal suspend fun loadHearingWhy(
     events: Flow<PlaybackEvent>,
     load: suspend () -> Boolean,
 ): HeardLoad = coroutineScope {
-    var reasonShown = false
+    var reason: String? = null
     // Undispatched, so it is subscribed before the load can fail. The events have no replay.
     val listener = launch(start = CoroutineStart.UNDISPATCHED) {
-        events.collect { if (it.userMessage() != null) reasonShown = true }
+        events.collect { event -> event.userMessage()?.let { reason = it } }
     }
     val loaded = load()
     // The reason is sent just before the load returns. Let the listener have its turn.
     if (!loaded) yield()
     listener.cancel()
-    HeardLoad(loaded, reasonShown)
+    HeardLoad(loaded, reason.takeUnless { loaded })
 }
 
-/** The page's own line for a failed load. The player's reason is better, so it stands alone. */
-internal fun failedLoadNotice(reasonShown: Boolean): String? =
-    if (reasonShown) null else "That book could not be loaded. Check its source in Settings."
+/**
+ * The page's line for a failed load: the player's reason, or a general one when
+ * it gave none. The player's message on screen is brief, and is lost when the
+ * app is not in front, so the page says it too.
+ */
+internal fun failedLoadNotice(reason: String?): String =
+    reason ?: "That book could not be loaded. Check its source in Settings."
+
+/** Settings cannot help with a file whose length is unknown. */
+internal fun noticeOffersSettings(notice: String): Boolean = notice != TRACK_LENGTHS_UNKNOWN_ERROR
 
 /**
  * Whether an open "Remove download?" question still has something to ask
@@ -493,7 +498,7 @@ class BookDetailViewModel @Inject constructor(
             if (load.loaded) {
                 onReady()
             } else {
-                _uiState.update { it.copy(playbackNotice = failedLoadNotice(load.reasonShown)) }
+                _uiState.update { it.copy(playbackNotice = failedLoadNotice(load.reason)) }
             }
         }
     }

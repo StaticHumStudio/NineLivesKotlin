@@ -89,6 +89,16 @@ class WidgetPlaybackTest {
         assertTrue(ran)
     }
 
+    @Test(timeout = 2_000) fun `only a tap that came before the restore finished counts as waiting for it`() = runBlocking {
+        val restored = CompletableDeferred<Unit>()
+        val early = async { waitedFor(restored, 10.seconds) }
+        yield()
+        restored.complete(Unit)
+        assertTrue(early.await())
+        assertFalse(waitedFor(restored, 10.seconds))
+        assertFalse(waitedFor(CompletableDeferred(), 50.milliseconds))
+    }
+
     @Test(timeout = 2_000) fun `a locked play tap opens unlock without waiting for the startup restore`() = runBlocking {
         var decided = false
         val plan = decideBinderTap(

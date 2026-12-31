@@ -139,6 +139,17 @@ class ParkedAtEndTest {
     }
 
     @Test
+    fun `a tap that waited for the restore is held only when that restore found the finish`() {
+        assertTrue(restoreFoundFinish(waited = true, parkedNow = true, loadFoundFinish = true))
+        // The first press after a normal restore, which already shows the end.
+        assertFalse(restoreFoundFinish(waited = false, parkedNow = true, loadFoundFinish = true))
+        // Already saved as finished before the restore asked the server.
+        assertFalse(restoreFoundFinish(waited = true, parkedNow = true, loadFoundFinish = false))
+        // Seeked back into the book meanwhile.
+        assertFalse(restoreFoundFinish(waited = true, parkedNow = false, loadFoundFinish = true))
+    }
+
+    @Test
     fun `a book the player shows is finished only when it shows its end`() {
         // A sync marked the stopped book finished, but the player still shows
         // 3 minutes in, so the listener has not seen it finished.

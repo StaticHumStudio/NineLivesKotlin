@@ -78,7 +78,7 @@ import javax.inject.Singleton
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
-import com.ninelivesaudio.app.widget.awaitThen
+import com.ninelivesaudio.app.widget.waitedFor
 
 enum class PlaybackState {
     STOPPED, LOADING, PLAYING, PAUSED, BUFFERING
@@ -722,6 +722,10 @@ internal fun playAfterLoad(
  * already showed as finished when Play was pressed starts over right away.
  */
 internal fun playFoundFinish(parkedNow: Boolean, finishedBefore: Boolean): Boolean = parkedNow && !finishedBefore
+
+/** Whether a Play that [waited] for the startup restore was pressed before that restore found the finish. */
+internal fun restoreFoundFinish(waited: Boolean, parkedNow: Boolean, loadFoundFinish: Boolean): Boolean =
+    waited && parkedNow && loadFoundFinish
 
 /**
  * Whether a book counted as finished before a load asked the server. A book
@@ -1414,10 +1418,21 @@ class PlaybackManager @Inject constructor(
      * Returns once the first [restoreCurrentItem] has finished, or after
      * [timeout]. A widget tap that wakes a dead process waits here, so it acts
      * on the restored book instead of racing the restore's staged load, which
-     * [play] ignores (widgets plan, Design delta 4).
+     * [play] ignores (widgets plan, Design delta 4). Answers whether the tap
+     * had to wait, for [holdFinishFoundByRestore].
      */
-    suspend fun awaitStartupRestore(timeout: Duration = 10.seconds) {
-        awaitThen(startupRestore, timeout) {}
+    suspend fun awaitStartupRestore(timeout: Duration = 10.seconds): Boolean = waitedFor(startupRestore, timeout)
+
+    /**
+     * Whether a widget's Play stops here because the restore it waited on is
+     * what found the book finished on another device. The tap came before
+     * anything showed that, so it counts as the press that found it
+     * ([playFoundFinish]). A tap that did not wait plays as usual.
+     */
+    fun holdFinishFoundByRestore(waitedForRestore: Boolean): Boolean {
+        if (!restoreFoundFinish(waitedForRestore, parkedAtEnd, loadFoundFinish)) return false
+        _currentBook.value?.let { announceFinishedElsewhere(it.id) }
+        return true
     }
 
     private suspend fun restoreCurrentItemOwned(): Boolean {

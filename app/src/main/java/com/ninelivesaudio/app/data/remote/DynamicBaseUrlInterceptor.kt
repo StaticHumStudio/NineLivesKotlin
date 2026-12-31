@@ -79,3 +79,30 @@ fun validatedServerBaseUrl(serverUrl: String): HttpUrl? {
     val parsed = serverUrl.trim().trimEnd('/').toHttpUrlOrNull() ?: return null
     return parsed.takeIf { it.scheme == "http" || it.scheme == "https" }
 }
+
+/** The server URL Connect stores for what was typed: https unless it says otherwise. */
+internal fun normalizeServerUrl(url: String): String {
+    var normalized = url.trim().replace("\\", "/")
+    if (normalized.isEmpty()) return ""
+
+    if ("://" !in normalized) {
+        normalized = when {
+            normalized.startsWith("https:", ignoreCase = true) ->
+                "https://${normalized.substringAfter(':').trimStart('/')}"
+            normalized.startsWith("http:", ignoreCase = true) ->
+                "http://${normalized.substringAfter(':').trimStart('/')}"
+            else -> "https://$normalized"
+        }
+    }
+
+    return normalized.trimEnd('/').removeSuffix("/api")
+}
+
+/**
+ * The host of [serverUrl], as typed or as stored, spelled the way OkHttp names
+ * it on a connection: lower case, and IPv6 in its short form without brackets.
+ * Everything that compares or stores a trusted certificate's host uses this.
+ * java.net.URI keeps the brackets and has no host for a name with an underscore.
+ */
+internal fun serverHost(serverUrl: String): String? =
+    validatedServerBaseUrl(normalizeServerUrl(serverUrl))?.host

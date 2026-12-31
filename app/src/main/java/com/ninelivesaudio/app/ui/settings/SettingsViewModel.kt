@@ -21,6 +21,7 @@ import com.ninelivesaudio.app.data.remote.AuthSessionIdentity
 import com.ninelivesaudio.app.data.remote.CredentialLoginResult
 import com.ninelivesaudio.app.data.remote.StoredTokenValidation
 import com.ninelivesaudio.app.data.remote.TokenValidationResult
+import com.ninelivesaudio.app.data.remote.serverHost
 import com.ninelivesaudio.app.data.repository.AudioBookRepository
 import com.ninelivesaudio.app.data.repository.LibraryRepository
 import com.ninelivesaudio.app.data.repository.clearServerLibraryCache
@@ -52,7 +53,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import java.net.URI
 import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 
@@ -237,7 +237,7 @@ class SettingsViewModel @Inject constructor(
         // Security
         val allowSelfSignedCertificates: Boolean = false,
         val trustedFingerprintHost: String? = null,
-        val hasTrustedFingerprint: Boolean = false,
+        val savedFingerprint: SavedFingerprint = SavedFingerprint.NONE,
 
         // Sync
         val isSyncing: Boolean = false,
@@ -433,7 +433,7 @@ class SettingsViewModel @Inject constructor(
         val settings = settingsManager.currentSettings
 
         _uiState.update { state ->
-            val configuredHost = extractServerHost(settings.serverUrl)
+            val configuredHost = serverHost(settings.serverUrl)
             state.copy(
                 appMode = settings.appMode,
                 serverUrl = settings.serverUrl,
@@ -441,9 +441,7 @@ class SettingsViewModel @Inject constructor(
                 useApiToken = settings.useApiToken,
                 allowSelfSignedCertificates = settings.allowSelfSignedCertificates,
                 trustedFingerprintHost = configuredHost,
-                hasTrustedFingerprint = configuredHost?.let {
-                    settingsManager.getTrustedCertificateFingerprint(it) != null
-                } == true,
+                savedFingerprint = settingsManager.savedFingerprint(configuredHost),
                 hasAuthToken = settingsManager.hasAuthToken.value,
                 settingsFilePath = settingsManager.settingsFilePath,
                 appVersion = getAppVersion(),
@@ -780,15 +778,13 @@ class SettingsViewModel @Inject constructor(
     // here ate every space as it was typed, so "john smith" could not be
     // entered. Connect trims both ends instead (see [trimmedForConnect]).
     fun onServerUrlChanged(value: String) {
-        val host = extractServerHost(value)
+        val host = serverHost(value)
         _uiState.update {
             it.copy(
                 serverUrl = value,
                 errorMessage = null,
                 trustedFingerprintHost = host,
-                hasTrustedFingerprint = host?.let { configuredHost ->
-                    settingsManager.getTrustedCertificateFingerprint(configuredHost) != null
-                } == true,
+                savedFingerprint = settingsManager.savedFingerprint(host),
             )
         }
     }
@@ -826,7 +822,7 @@ class SettingsViewModel @Inject constructor(
         settingsManager.clearTrustedCertificateFingerprint(host)
         _uiState.update {
             it.copy(
-                hasTrustedFingerprint = false,
+                savedFingerprint = SavedFingerprint.NONE,
                 successMessage = "Trusted certificate fingerprint reset for $host",
                 errorMessage = null,
             )
@@ -1815,18 +1811,15 @@ internal fun sessionIdentityForOutcome(
 internal fun SettingsViewModel.UiState.trimmedForConnect(): SettingsViewModel.UiState =
     copy(serverUrl = serverUrl.trim(), username = username.trim())
 
-/**
- * The host a trusted certificate fingerprint belongs to, from the server URL as
- * typed. Leading or trailing spaces in the field do not change the host.
- */
-internal fun extractServerHost(serverUrl: String): String? {
-    val trimmed = serverUrl.trim()
-    if (trimmed.isEmpty()) return null
-    return try {
-        URI(trimmed).host?.lowercase()
-    } catch (_: Exception) {
-        null
-    }
+/** What Settings can say about a host's trusted certificate fingerprint. */
+enum class SavedFingerprint { NONE, SAVED, UNREADABLE }
+
+/** A failed read is its own answer. "None saved" would promise first contact, and the connection refuses instead. */
+internal fun SettingsManager.savedFingerprint(host: String?): SavedFingerprint = try {
+    if (host == null || getTrustedCertificateFingerprint(host) == null) SavedFingerprint.NONE else SavedFingerprint.SAVED
+} catch (e: Exception) {
+    Log.e("SettingsViewModel", "The trusted fingerprint could not be read", e)
+    SavedFingerprint.UNREADABLE
 }
 
 internal enum class PasswordLoginOutcome {

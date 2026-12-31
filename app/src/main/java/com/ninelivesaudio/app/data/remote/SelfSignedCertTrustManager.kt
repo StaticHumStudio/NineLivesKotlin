@@ -5,7 +5,6 @@ import com.ninelivesaudio.app.service.SettingsManager
 import okhttp3.OkHttpClient
 import okhttp3.internal.tls.OkHostnameVerifier
 import java.net.Socket
-import java.net.URI
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -78,8 +77,7 @@ object SelfSignedCertTrustManager {
         )
 
         val isConfiguredHost = { host: String ->
-            val configured = runCatching { URI(settingsManager.currentSettings.serverUrl).host }.getOrNull()
-            configured != null && host.equals(configured, ignoreCase = true)
+            host.equals(serverHost(settingsManager.currentSettings.serverUrl), ignoreCase = true)
         }
         val trustManager = PrefGatedTrustManager(platformTrustManager(), allowSelfSigned, tofu, isConfiguredHost)
         val sslContext = SSLContext.getInstance("TLS")
@@ -192,15 +190,8 @@ internal class TofuServerTrust(
 
         chain.forEach { cert -> cert.checkValidity() }
 
-        val configuredHost = try {
-            URI(serverUrl()).host?.lowercase()
-        } catch (_: Exception) {
-            null
-        }
-
-        if (configuredHost.isNullOrEmpty()) {
-            throw CertificateException("Configured server host is invalid")
-        }
+        val configuredHost = serverHost(serverUrl())
+            ?: throw CertificateException("Configured server host is invalid")
 
         val leafCert = chain.first()
         val fingerprint = leafCert.sha256Fingerprint()
@@ -234,11 +225,9 @@ internal class TofuServerTrust(
     override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
 
     override fun verify(hostname: String, session: SSLSession): Boolean {
-        val url = serverUrl()
-        if (url.isEmpty()) return false
+        val configuredHost = serverHost(serverUrl()) ?: return false
 
         return try {
-            val configuredHost = URI(url).host
             val matches = hostname.equals(configuredHost, ignoreCase = true)
             if (!matches) return false
 
@@ -250,14 +239,13 @@ internal class TofuServerTrust(
             // The read stays outside the inner try: a stored fingerprint that
             // cannot be read refuses the connection. Only the enrollment is
             // wrapped, so a failed save never blocks a valid connection.
-            val normalizedHost = configuredHost?.lowercase()
-            val firstContact = !normalizedHost.isNullOrEmpty() && trustedFingerprint(normalizedHost) == null
+            val firstContact = trustedFingerprint(configuredHost) == null
             try {
                 if (firstContact) {
                     val leaf = session.peerCertificates.firstOrNull() as? X509Certificate
                     if (leaf != null) {
-                        saveFingerprint(normalizedHost, leaf.sha256Fingerprint())
-                        log(Log.INFO, "TOFU enrolled fingerprint for host=$normalizedHost from verified session")
+                        saveFingerprint(configuredHost, leaf.sha256Fingerprint())
+                        log(Log.INFO, "TOFU enrolled fingerprint for host=$configuredHost from verified session")
                     }
                 }
             } catch (e: Exception) {

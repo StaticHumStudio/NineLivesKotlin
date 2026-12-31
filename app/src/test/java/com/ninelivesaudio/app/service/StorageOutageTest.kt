@@ -6,6 +6,8 @@ import com.ninelivesaudio.app.data.remote.MemoryPrefs
 import com.ninelivesaudio.app.domain.model.AppSettings
 import com.ninelivesaudio.app.service.download.settingsReadyForDrain
 import com.ninelivesaudio.app.startUpOnceSettingsAreReadable
+import com.ninelivesaudio.app.ui.settings.SavedFingerprint
+import com.ninelivesaudio.app.ui.settings.savedFingerprint
 import java.io.File
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
@@ -123,6 +125,39 @@ class StorageOutageTest {
             fail("a failed read answered as first contact")
         } catch (_: SecurityException) {
         }
+    }
+
+    @Test
+    fun `Settings shows an unreadable fingerprint as unreadable, and Reset clears only that one`() {
+        signedInDisk()
+        disk.edit().putString("trusted_cert_fingerprint_::1", "CC:DD").commit()
+        val oneBadFingerprint = object : SharedPreferences by disk {
+            override fun getString(key: String, defValue: String?): String? =
+                if (key == "trusted_cert_fingerprint_::1" && disk.contains(key)) throw SecurityException("bad entry")
+                else disk.getString(key, defValue)
+        }
+        val settings = manager(oneBadFingerprint)
+        assertEquals(SavedFingerprint.UNREADABLE, settings.savedFingerprint("::1"))
+
+        settings.clearTrustedCertificateFingerprint("::1")
+        assertEquals(SavedFingerprint.NONE, settings.savedFingerprint("::1"))
+        assertEquals(SavedFingerprint.SAVED, settings.savedFingerprint("abs.local"))
+        assertEquals(SavedFingerprint.NONE, settings.savedFingerprint(null))
+    }
+
+    @Test
+    fun `a load cancelled before the token is known does not count as loaded`() = runBlocking {
+        signedInDisk()
+        val settings = manager()
+        val caller = launch(start = CoroutineStart.LAZY) { settings.loadSettings() }
+        disk.afterRead = { key -> if (key == "auth_token") caller.cancel() }
+        caller.join()
+        assertFalse(settings.isLoaded.value)
+
+        disk.afterRead = {}
+        settings.loadSettings()
+        assertTrue(settings.isLoaded.value)
+        assertTrue(settings.hasAuthToken.value)
     }
 
     @Test

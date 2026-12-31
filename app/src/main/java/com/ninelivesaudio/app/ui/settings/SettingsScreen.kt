@@ -370,10 +370,13 @@ fun SettingsScreen(
                 )
 
                 Text(
-                    text = if (uiState.hasTrustedFingerprint) {
-                        "Trusted fingerprint saved for ${uiState.trustedFingerprintHost}."
-                    } else {
-                        "No trusted fingerprint stored yet for this host."
+                    text = when (uiState.savedFingerprint) {
+                        SavedFingerprint.SAVED ->
+                            "Trusted fingerprint saved for ${uiState.trustedFingerprintHost}."
+                        SavedFingerprint.UNREADABLE ->
+                            "The saved fingerprint for ${uiState.trustedFingerprintHost} can't be read. " +
+                                "Reset it to trust this server's certificate again."
+                        SavedFingerprint.NONE -> "No trusted fingerprint stored yet for this host."
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = NineLivesTheme.colors.archiveTextMuted,

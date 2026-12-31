@@ -1425,21 +1425,4 @@ class ApiService @Inject constructor(
             nonNegative.coerceIn(0.0, 1.0)
         }
     }
-
-    private fun normalizeServerUrl(url: String): String {
-        var normalized = url.trim().replace("\\", "/")
-        if (normalized.isEmpty()) return ""
-
-        if ("://" !in normalized) {
-            normalized = when {
-                normalized.startsWith("https:", ignoreCase = true) ->
-                    "https://${normalized.substringAfter(':').trimStart('/')}"
-                normalized.startsWith("http:", ignoreCase = true) ->
-                    "http://${normalized.substringAfter(':').trimStart('/')}"
-                else -> "https://$normalized"
-            }
-        }
-
-        return normalized.trimEnd('/').removeSuffix("/api")
-    }
 }

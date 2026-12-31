@@ -49,6 +49,13 @@ data class AppSettings(
     val sleepTimerRewindSeconds: Int = 15,   // rewind on timer stop: 0–60, step 5
     // Dossier: count archived (LOCAL soft-deleted) books in listening stats.
     val includeArchivedInStats: Boolean = true,
+    // How the listener left the Library, one choice for the whole app. The
+    // sort and grouping are enum names kept as text, because an unknown enum
+    // name would make this whole document unreadable. Read them through
+    // withSavedChoices, which falls back to the default on an unknown name.
+    val librarySortMode: String = "RECENTLY_PLAYED",
+    val libraryViewMode: String = "ALL",
+    val libraryHideFinished: Boolean = false,
     val lastSeenChangelogVersion: String = "",
     val lastSync: LastSyncRecord? = null,
     // Per-install high water mark for persisted sync outcomes. Ordering a

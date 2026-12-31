@@ -77,15 +77,21 @@ internal fun legacyCleanupFailureMessage(deleted: Boolean): String? =
     }
 
 /**
- * [snapshot] with the playback speed taken from [latest].
+ * [snapshot] with the playback speed and the Library's sort, grouping and Hide
+ * finished taken from [latest].
  *
  * For code that writes back a whole settings copy taken earlier (a failed
- * login's rollback, the startup library repair). The listener's speed is
- * saved in the background whenever it changes, so a copy taken a moment ago
- * can hold an older speed. Every other field of [snapshot] is kept exactly.
+ * login's rollback, the startup library repair). These are saved in the
+ * background whenever the listener changes them, so a copy taken a moment ago
+ * can hold older ones. Every other field of [snapshot] is kept exactly.
  */
-internal fun keepingLatestPlaybackSpeed(snapshot: AppSettings, latest: AppSettings): AppSettings =
-    snapshot.copy(playbackSpeed = latest.playbackSpeed)
+internal fun keepingLatestListenerChoices(snapshot: AppSettings, latest: AppSettings): AppSettings =
+    snapshot.copy(
+        playbackSpeed = latest.playbackSpeed,
+        librarySortMode = latest.librarySortMode,
+        libraryViewMode = latest.libraryViewMode,
+        libraryHideFinished = latest.libraryHideFinished,
+    )
 
 internal fun shouldImportLegacySettings(encryptedSettingsJson: String?): Boolean =
     encryptedSettingsJson == null

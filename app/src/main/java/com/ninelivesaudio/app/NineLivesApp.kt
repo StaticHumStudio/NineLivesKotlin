@@ -19,7 +19,7 @@ import com.ninelivesaudio.app.service.ConnectivityMonitor
 import com.ninelivesaudio.app.service.SettingsManager
 import com.ninelivesaudio.app.service.SyncManager
 import com.ninelivesaudio.app.service.repairedLibrarySelections
-import com.ninelivesaudio.app.service.keepingLatestPlaybackSpeed
+import com.ninelivesaudio.app.service.keepingLatestListenerChoices
 import dagger.hilt.android.HiltAndroidApp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -237,7 +237,7 @@ class NineLivesApp : Application(), ImageLoaderFactory {
         // Only ever reached with settings really read from disk, so this never
         // saves a "repair" of in-memory defaults over the real ones.
         if (repairedSettings != loadedSettings) {
-            settingsManager.updateSettings { keepingLatestPlaybackSpeed(repairedSettings, it) }
+            settingsManager.updateSettings { keepingLatestListenerChoices(repairedSettings, it) }
         }
         apiService.initializeFromSettings()
         // serverUrl + token are now loaded, so it is safe to probe the

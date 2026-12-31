@@ -372,7 +372,10 @@ class LibraryViewModel @Inject constructor(
         val selectedLibraryFetchPersisted: Boolean = false,
     )
 
-    private val _uiState = MutableStateFlow(UiState())
+    // Starts from the saved choices, so the first shelf is already the
+    // listener's own. MainActivity opens no screen until the settings have
+    // really been read, so these are never the placeholder defaults.
+    private val _uiState = MutableStateFlow(UiState().withSavedChoices(settingsManager.currentSettings))
     val uiState: StateFlow<UiState> = _uiState.asStateFlow()
     private var autoDownloadedOnly = false
 
@@ -945,10 +948,12 @@ class LibraryViewModel @Inject constructor(
 
     fun onViewModeChanged(mode: ViewMode) {
         updateFilterInputs { it.copy(viewMode = mode, selectedGroupFilter = null) }
+        saveChoice { it.copy(libraryViewMode = mode.name) }
     }
 
     fun onSortModeChanged(mode: SortMode) {
         updateFilterInputs { it.copy(sortMode = mode) }
+        saveChoice { it.copy(librarySortMode = mode.name) }
     }
 
     fun onGroupFilterSelected(group: String?) {
@@ -961,6 +966,7 @@ class LibraryViewModel @Inject constructor(
 
     fun onHideFinishedChanged(value: Boolean) {
         updateFilterInputs { it.copy(hideFinished = value) }
+        saveChoice { it.copy(libraryHideFinished = value) }
     }
 
     fun onShowDownloadedOnlyChanged(value: Boolean) {
@@ -989,6 +995,22 @@ class LibraryViewModel @Inject constructor(
                 showDownloadedOnly = false,
                 sortMode = SortMode.RECENTLY_PLAYED,
             )
+        }
+        saveChoice {
+            it.copy(
+                librarySortMode = SortMode.RECENTLY_PLAYED.name,
+                libraryViewMode = ViewMode.ALL.name,
+                libraryHideFinished = false,
+            )
+        }
+    }
+
+    /** Taps run on the main thread and settings writes queue in order, so the last tap wins. */
+    private fun saveChoice(change: (AppSettings) -> AppSettings) {
+        viewModelScope.launch {
+            saveLibraryChoice(settingsManager::updateSettings, change) { e ->
+                Log.w(TAG, "Could not save how the Library is sorted", e)
+            }
         }
     }
 
@@ -1166,6 +1188,37 @@ class LibraryViewModel @Inject constructor(
         applyFilter()
     }
 
+}
+
+// ─── Remembered choices ───────────────────────────────────────────────────
+
+/**
+ * This state showing the sort, grouping and Hide finished saved in [settings].
+ * A name this build does not know leaves the default in place. The grouping is
+ * the listener's pick even while it is locked, so it comes back on an unlock.
+ */
+internal fun LibraryViewModel.UiState.withSavedChoices(settings: AppSettings): LibraryViewModel.UiState = copy(
+    sortMode = SortMode.entries.firstOrNull { it.name == settings.librarySortMode } ?: sortMode,
+    viewMode = ViewMode.entries.firstOrNull { it.name == settings.libraryViewMode } ?: viewMode,
+    hideFinished = settings.libraryHideFinished,
+)
+
+/**
+ * Saves one Library choice. [change] touches only the fields the listener
+ * changed, on top of the settings as they are on disk, so nothing else is
+ * ever written over. Once started it finishes, even if the listener backs out
+ * of the app right after the tap. A failed write costs the memory, not the app.
+ */
+internal suspend fun saveLibraryChoice(
+    updateSettings: suspend ((AppSettings) -> AppSettings) -> Unit,
+    change: (AppSettings) -> AppSettings,
+    onFailure: (Exception) -> Unit,
+) = withContext(NonCancellable) {
+    try {
+        updateSettings(change)
+    } catch (e: Exception) {
+        onFailure(e)
+    }
 }
 
 // ─── Load-path decisions (internal for testability) ───────────────────────

@@ -5,7 +5,7 @@ import android.util.Log
 import com.ninelivesaudio.app.data.remote.dto.*
 import com.ninelivesaudio.app.domain.model.*
 import com.ninelivesaudio.app.service.SettingsManager
-import com.ninelivesaudio.app.service.keepingLatestPlaybackSpeed
+import com.ninelivesaudio.app.service.keepingLatestListenerChoices
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -285,7 +285,7 @@ class ApiService @Inject constructor(
                 var previousTokenServerUrl = previousSettings.serverUrl
                 var attemptedToken: String? = null
                 suspend fun restorePreviousSettings() {
-                    settingsManager.updateSettings { keepingLatestPlaybackSpeed(previousSettings, it) }
+                    settingsManager.updateSettings { keepingLatestListenerChoices(previousSettings, it) }
                     attemptedToken?.let {
                         settingsManager.replaceAuthTokenIfCurrent(
                             expected = it,
@@ -427,7 +427,7 @@ class ApiService @Inject constructor(
                                     attemptedToken = normalizedToken,
                                     readStoredToken = { settingsManager.getAuthToken() },
                                     replaceStoredToken = ::putStoredTokenBack,
-                                    restorePreviousSettings = { settingsManager.updateSettings { keepingLatestPlaybackSpeed(previousSettings, it) } },
+                                    restorePreviousSettings = { settingsManager.updateSettings { keepingLatestListenerChoices(previousSettings, it) } },
                                     restoreRuntimeAuth = ::putRuntimeAuthBack,
                                     recordMutation = { recordAuthMutation() },
                                 )
@@ -451,7 +451,7 @@ class ApiService @Inject constructor(
                             attemptedToken = normalizedToken,
                             readStoredToken = { settingsManager.getAuthToken() },
                             replaceStoredToken = ::putStoredTokenBack,
-                            restorePreviousSettings = { settingsManager.updateSettings { keepingLatestPlaybackSpeed(previousSettings, it) } },
+                            restorePreviousSettings = { settingsManager.updateSettings { keepingLatestListenerChoices(previousSettings, it) } },
                             restoreRuntimeAuth = ::putRuntimeAuthBack,
                             recordMutation = { recordAuthMutation() },
                         )

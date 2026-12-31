@@ -73,6 +73,11 @@ object DownloadSlotResolver {
     /**
      * The book a free install keeps, or null when nothing qualifies.
      *
+     * A paused book with nothing on the phone comes after every other occupant
+     * (see [isOnlyPaused]). This runs again on every free cold start, so
+     * streaming a paused book would otherwise take the slot from the one that
+     * is downloading.
+     *
      * Ladder, in order: most recently played, then most recently completed, then
      * most recently started, then lowest id. The last rung exists so the answer
      * is deterministic even when a book has no timestamps at all. A rule that
@@ -80,9 +85,16 @@ object DownloadSlotResolver {
      */
     fun resolveWinner(candidates: List<SlotCandidate>): String? =
         eligible(candidates)
-            .sortedWith(WINNER_ORDER)
+            .sortedWith(compareBy<SlotCandidate> { it.isOnlyPaused() }.then(WINNER_ORDER))
             .firstOrNull()
             ?.audioBookId
+
+    /**
+     * Whether every other occupant is a paused book with nothing on the phone,
+     * so resuming [audioBookId] still leaves one book downloading or offline.
+     */
+    fun onlyPausedRivals(audioBookId: String, candidates: List<SlotCandidate>): Boolean =
+        eligible(candidates).all { it.audioBookId == audioBookId || it.isOnlyPaused() }
 
     /**
      * Whether a persisted winner still holds the slot.
@@ -125,6 +137,10 @@ object DownloadSlotResolver {
             .thenByDescending(nullsFirst<Long>()) { it.completedAt }
             .thenByDescending(nullsFirst<Long>()) { it.startedAt }
             .thenBy { it.audioBookId }
+
+    /** Paused before it finished: nothing is moving and there is no offline copy. */
+    private fun SlotCandidate.isOnlyPaused(): Boolean =
+        downloadStatus == DownloadStatus.Paused && !(isDownloaded && hasLocalPath && filesExist)
 
     private fun SlotCandidate.occupiesSlot(): Boolean {
         // First and unconditional. Local-folder books have no DownloadItems row

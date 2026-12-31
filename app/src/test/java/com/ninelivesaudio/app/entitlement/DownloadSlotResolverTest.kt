@@ -230,6 +230,66 @@ class DownloadSlotResolverTest {
         }
     }
 
+    // ─── Paused books with nothing on the phone ───────────────────────────────
+
+    private fun unfinished(id: String, status: DownloadStatus, playedAt: Long? = null, startedAt: Long? = null) = candidate(
+        id,
+        status = status,
+        isDownloaded = false,
+        hasLocalPath = false,
+        filesExist = false,
+        progressUpdatedAt = playedAt,
+        startedAt = startedAt,
+    )
+
+    /**
+     * The winner is picked again on every free cold start. Streaming a paused
+     * book used to hand it the slot, which paused the one that was downloading.
+     */
+    @Test
+    fun `a paused book never takes the slot from one that is moving or finished`() {
+        val paused = unfinished("paused", DownloadStatus.Paused, playedAt = 999, startedAt = 999)
+
+        for (status in listOf(DownloadStatus.Preparing, DownloadStatus.Queued, DownloadStatus.Downloading)) {
+            assertEquals("$status", "other", DownloadSlotResolver.resolveWinner(listOf(paused, unfinished("other", status))))
+        }
+        assertEquals("other", DownloadSlotResolver.resolveWinner(listOf(paused, candidate("other"))))
+        assertEquals("other", DownloadSlotResolver.resolveWinner(listOf(paused, candidate("other", status = null))))
+    }
+
+    @Test
+    fun `paused books among themselves keep the ladder`() {
+        val played = unfinished("played", DownloadStatus.Paused, playedAt = 1, startedAt = 1)
+        val newer = unfinished("newer", DownloadStatus.Paused, startedAt = 2)
+
+        assertEquals("played", DownloadSlotResolver.resolveWinner(listOf(newer, played)))
+    }
+
+    @Test
+    fun `a paused row over a finished copy still counts as finished`() {
+        val copy = candidate("copy", status = DownloadStatus.Paused, progressUpdatedAt = 2)
+
+        assertEquals("copy", DownloadSlotResolver.resolveWinner(listOf(candidate("other", progressUpdatedAt = 1), copy)))
+        assertFalse(DownloadSlotResolver.onlyPausedRivals("me", listOf(copy)))
+    }
+
+    @Test
+    fun `only paused books with nothing on the phone make way for a resume`() {
+        val me = unfinished("me", DownloadStatus.Paused)
+        val paused = unfinished("paused", DownloadStatus.Paused)
+        val rest = listOf(
+            candidate("local", isLocal = true, status = null),
+            unfinished("failed", DownloadStatus.Failed),
+        )
+        assertTrue(DownloadSlotResolver.onlyPausedRivals("me", rest + me + paused))
+
+        val holders = listOf(DownloadStatus.Preparing, DownloadStatus.Queued, DownloadStatus.Downloading)
+            .map { unfinished("holder", it) } + candidate("holder") + candidate("holder", status = null)
+        for (holder in holders) {
+            assertFalse("$holder", DownloadSlotResolver.onlyPausedRivals("me", rest + me + paused + holder))
+        }
+    }
+
     // ─── Revalidation ─────────────────────────────────────────────────────────
 
     @Test

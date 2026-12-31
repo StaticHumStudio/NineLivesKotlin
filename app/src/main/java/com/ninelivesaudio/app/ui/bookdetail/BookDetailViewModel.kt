@@ -480,8 +480,14 @@ class BookDetailViewModel @Inject constructor(
                 // unlocked and came back, would be its own small lie.
                 // A book held for Wi-Fi says so, or the Queued button just
                 // sits there on mobile data looking broken.
+                // The row can be one the book already had, and Room says
+                // nothing about a row that did not change, so a button still on
+                // the optimistic state takes that row's own status.
                 is DownloadManager.QueueResult.Queued -> _uiState.update {
                     it.copy(
+                        downloadState = if (it.downloadState == DownloadButtonState.QUEUED) {
+                            downloadButtonState(result.item.status, it.isDownloaded)
+                        } else it.downloadState,
                         downloadNotice = if (result.waitingForWifi) WifiOnlyCopy.QUEUED_NOTICE else null,
                         downloadNoticeOffersUnlock = false,
                     )
@@ -524,6 +530,9 @@ class BookDetailViewModel @Inject constructor(
                         downloadNoticeOffersUnlock = false,
                     )
                 }
+
+                // The button already follows the row, or a newer tap's row.
+                DownloadManager.QueueResult.Withdrawn -> Unit
 
                 DownloadManager.QueueResult.NotApplicable ->
                     _uiState.update { it.copy(downloadState = previous, downloadProgress = 0) }

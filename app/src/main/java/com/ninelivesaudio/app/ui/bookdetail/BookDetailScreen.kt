@@ -19,6 +19,9 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -28,6 +31,7 @@ import com.ninelivesaudio.app.domain.model.Chapter
 import com.ninelivesaudio.app.domain.model.ListeningSession
 import com.ninelivesaudio.app.domain.util.toClockString
 import com.ninelivesaudio.app.domain.util.toHumanReadableString
+import com.ninelivesaudio.app.service.download.QueuePauseCopy
 import com.ninelivesaudio.app.ui.bookdetail.BookDetailViewModel.DownloadButtonState
 import com.ninelivesaudio.app.ui.components.ContainmentFrame
 import com.ninelivesaudio.app.ui.components.chapterTitleAfterOwnNumber
@@ -445,10 +449,23 @@ private fun BookDetailContent(
                         onDeleteDownload = onDeleteDownload,
                     )
 
+                    // A paused queue says so and wins over the Wi-Fi notice,
+                    // since Wi-Fi alone would not start the book.
+                    if (uiState.waitingInPausedQueue) {
+                        Text(
+                            text = QueuePauseCopy.BOOK_NOTICE,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = NineLivesTheme.colors.archiveTextSecondary,
+                            modifier = Modifier
+                                .padding(top = 8.dp)
+                                .semantics { liveRegion = LiveRegionMode.Polite },
+                        )
+                    }
+
                     // Shown only when a download was actually refused. The cap
                     // used to be enforced in total silence, which is how it got
                     // reported as a broken download button.
-                    uiState.downloadNotice?.let { message ->
+                    uiState.downloadNotice?.takeUnless { uiState.waitingInPausedQueue }?.let { message ->
                         Text(
                             text = message,
                             style = MaterialTheme.typography.bodySmall,

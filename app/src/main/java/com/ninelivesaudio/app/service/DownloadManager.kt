@@ -17,6 +17,7 @@ import com.ninelivesaudio.app.service.download.DOWNLOAD_WORK_NAME
 import com.ninelivesaudio.app.service.download.appOpenAction
 import com.ninelivesaudio.app.service.download.cancelMayTouchFiles
 import com.ninelivesaudio.app.service.download.DrainRun
+import com.ninelivesaudio.app.service.download.QueuePause
 import com.ninelivesaudio.app.service.download.RunningDrain
 import com.ninelivesaudio.app.service.download.restartQueueOnceReady
 import com.ninelivesaudio.app.service.download.restartQueueWhenServerIsReady
@@ -138,12 +139,24 @@ class DownloadManager @Inject constructor(
      * process is a prime kill candidate precisely BECAUSE it is idle, and the
      * paused notification carrying the only Resume control died with it. That
      * left a stopped queue, no notification, and no on-screen control to lift it.
+     *
+     * Changed only under [rowMutex], so it cannot race a new download.
      */
-    private var downloadsPaused: Boolean
-        get() = slotStore.downloadsPaused
-        set(value) {
-            slotStore.downloadsPaused = value
-        }
+    private val queuePause by lazy { QueuePause(slotStore.downloadsPaused) { slotStore.downloadsPaused = it } }
+
+    /** The queue pause, for the screens that show it and offer Resume. */
+    val queuePaused: StateFlow<Boolean> get() = queuePause.paused
+
+    private val downloadsPaused: Boolean get() = queuePause.paused.value
+
+    /**
+     * Lift the queue pause once nothing it holds is left, or it traps every
+     * later download. See [QueuePause]. Caller holds [rowMutex].
+     */
+    private suspend fun liftPauseIfNothingLeft() {
+        val lifted = queuePause.liftIfNothingLeft { downloadItemDao.getDownloadable().map { it.toDomain() } }
+        if (lifted) DownloadNotifications.clearPaused(context)
+    }
 
     /** Whether the drain worker should hold (used by the worker to stop draining). */
     fun isDownloadsPaused(): Boolean = downloadsPaused
@@ -384,12 +397,14 @@ class DownloadManager @Inject constructor(
      *
      * Without this a pause is a trap: the queue stays stopped, the notification
      * carrying Resume died with the process, and there is nothing left to press.
+     *
+     * A pause with nothing left to hold is lifted instead, which frees phones
+     * an older version left stuck.
      */
-    suspend fun restorePausedNotificationIfNeeded() {
-        if (!downloadsPaused) return
+    suspend fun restorePausedNotificationIfNeeded(): Unit = rowMutex.withLock {
+        liftPauseIfNothingLeft()
+        if (!downloadsPaused) return@withLock
         val pending = downloadItemDao.getDownloadable().map { it.toDomain() }
-        if (pending.isEmpty()) return
-
         DownloadNotifications.showPaused(context, selectNextDownload(pending)?.title ?: "")
     }
 
@@ -552,6 +567,9 @@ class DownloadManager @Inject constructor(
             // sweep cleaned it up. A blind upsert would resurrect it and put the
             // free tier over its cap.
             val promoted = rowMutex.withLock {
+                // Judged before this book joins the queue: a pause that still
+                // holds another book stays, a leftover one must not trap this.
+                liftPauseIfNothingLeft()
                 slotMutex.withLock {
                     val existing = downloadItemDao.getById(downloadId)
                     val rowStillOurs = existing?.status == DownloadStatus.Preparing.ordinal
@@ -681,6 +699,7 @@ class DownloadManager @Inject constructor(
                     writeRow = { downloadItemDao.upsert(it.toEntity()) },
                 )
             }
+            liftPauseIfNothingLeft()
         }
 
         // The winner may now be downloadable and unblocked, so restart. Honours
@@ -758,7 +777,7 @@ class DownloadManager @Inject constructor(
                 readRow = { downloadItemDao.getById(downloadId)?.toDomain() },
                 readBook = { audioBookDao.getById(it)?.toDomain() },
                 writeRow = { downloadItemDao.upsert(it.toEntity()) },
-            )
+            ).also { liftPauseIfNothingLeft() }
         }
         if (wasDownloading) {
             // The engine was stopped above; let the drain continue with the rest.
@@ -775,6 +794,7 @@ class DownloadManager @Inject constructor(
         // either sees the Queued row or deletes it before this reads it.
         rowMutex.withLock {
             val entity = downloadItemDao.getById(downloadId) ?: return ResumeResult.NOT_RESUMABLE
+            liftPauseIfNothingLeft()
             val decision = slotMutex.withLock {
                 val decided = decideResume(entity.toDomain().status) {
                     slotStore.canClaim(entity.audioBookId)
@@ -798,20 +818,27 @@ class DownloadManager @Inject constructor(
     }
 
     /** Pause the whole download queue: stop the drain and show a Resume notification. */
-    suspend fun pauseQueue() {
-        downloadsPaused = true
+    suspend fun pauseQueue(): Unit = rowMutex.withLock {
+        queuePause.set(true)
         // Stop the drain worker; the active book stays Downloading in Room and is
         // resumed first when the queue restarts.
         workManager.cancelUniqueWork(DOWNLOAD_WORK_NAME)
         val current = selectNextDownload(downloadItemDao.getDownloadable().map { it.toDomain() })
-        DownloadNotifications.showPaused(context, current?.title ?: "")
+        if (current != null) {
+            DownloadNotifications.showPaused(context, current.title)
+            // The last book can still finish while its engine stops.
+            awaitDrainStopped()
+        }
+        liftPauseIfNothingLeft()
     }
 
     /** Resume the whole download queue. */
-    suspend fun resumeQueue() {
-        downloadsPaused = false
-        DownloadNotifications.clearPaused(context)
-        enqueueDrain(replace = false)
+    suspend fun resumeQueue(): Unit = finishInOwnerScope(scope) {
+        rowMutex.withLock {
+            queuePause.set(false)
+            DownloadNotifications.clearPaused(context)
+            enqueueDrainHoldingRowLock(replace = false)
+        }
     }
 
     /** Cancel a download and clean up; restart the drain if it was the active one. */
@@ -819,35 +846,42 @@ class DownloadManager @Inject constructor(
         // Held from the read to the last deleted file. Resume, promotion and
         // every drain start wait here, so nothing can bring this book's row
         // back or start a drain while its files are being judged.
-        val wasDownloading = rowMutex.withLock {
-            val audioBookId = downloadItemDao.getById(downloadId)?.audioBookId
-            if (audioBookId == null) {
-                dropMeteredOverride(downloadId)
-                return@withLock false
-            }
-            ownership.actOnceEngineIsOff(
-                audioBookId = audioBookId,
-                rowIsDownloading = { isDownloadingRow(downloadId) },
-                stopEngine = { stopDrainAndAwait() },
-            ) { stop ->
-                val entity = downloadItemDao.getById(downloadId)
-                downloadItemDao.deleteById(downloadId)
-                dropMeteredOverride(downloadId)
-                if (entity != null && cancelMayTouchFiles(entity.status, stop.wasDownloading, stop.stopConfirmed)) {
-                    removeCancelledPartialFiles(entity.audioBookId, startedWriting = entity.downloadedBytes > 0)
-                }
-                stop.wasDownloading
+        rowMutex.withLock {
+            val wasDownloading = cancelRowHoldingRowLock(downloadId)
+            // Still under the lock, or a download queued right here would have
+            // its new drain cancelled.
+            if (downloadItemDao.getDownloadable().isEmpty()) {
+                // Nothing left to download: stop the drain and clear the notification
+                // so it doesn't linger after cancelling the last item.
+                workManager.cancelUniqueWork(DOWNLOAD_WORK_NAME)
+                DownloadNotifications.clearAll(context)
+                liftPauseIfNothingLeft()
+            } else if (wasDownloading) {
+                // More queued: the engine was stopped above, so continue with the rest.
+                enqueueDrainHoldingRowLock(replace = true)
             }
         }
+    }
 
-        if (downloadItemDao.getDownloadable().isEmpty()) {
-            // Nothing left to download: stop the drain and clear the notification
-            // so it doesn't linger after cancelling the last item.
-            workManager.cancelUniqueWork(DOWNLOAD_WORK_NAME)
-            DownloadNotifications.clearAll(context)
-        } else if (wasDownloading) {
-            // More queued: the engine was stopped above, so continue with the rest.
-            enqueueDrain(replace = true)
+    /** The row and file half of [cancelDownload]. True when it was downloading. Caller holds [rowMutex]. */
+    private suspend fun cancelRowHoldingRowLock(downloadId: String): Boolean {
+        val audioBookId = downloadItemDao.getById(downloadId)?.audioBookId
+        if (audioBookId == null) {
+            dropMeteredOverride(downloadId)
+            return false
+        }
+        return ownership.actOnceEngineIsOff(
+            audioBookId = audioBookId,
+            rowIsDownloading = { isDownloadingRow(downloadId) },
+            stopEngine = { stopDrainAndAwait() },
+        ) { stop ->
+            val entity = downloadItemDao.getById(downloadId)
+            downloadItemDao.deleteById(downloadId)
+            dropMeteredOverride(downloadId)
+            if (entity != null && cancelMayTouchFiles(entity.status, stop.wasDownloading, stop.stopConfirmed)) {
+                removeCancelledPartialFiles(entity.audioBookId, startedWriting = entity.downloadedBytes > 0)
+            }
+            stop.wasDownloading
         }
     }
 
@@ -903,7 +937,7 @@ class DownloadManager @Inject constructor(
             ) { stop ->
                 removed = deleteDownloadedFilesAndRows(audioBookId, downloadItemDao.getByAudioBookId(audioBookId)?.id)
                 stop.wasDownloading
-            }
+            }.also { liftPauseIfNothingLeft() }
         }
         if (wasDownloading) {
             // Restart the drain for whatever else is queued.

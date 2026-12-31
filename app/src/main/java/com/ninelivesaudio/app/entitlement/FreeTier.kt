@@ -21,6 +21,14 @@ object FreeTier {
     const val DOWNLOAD_SLOT_NOTICE = "Free keeps one downloaded book at a time. " +
         "Delete the one you have, or unlock for unlimited offline books."
 
+    /** The same refusal when the only thing in the way is a paused download, so there is nothing to delete. */
+    const val PAUSED_DOWNLOAD_SLOT_NOTICE = "Free keeps one download at a time, and you have one paused. " +
+        "Cancel it in Downloads, or unlock for unlimited offline books."
+
+    /** What to say when the free slot refuses a download. */
+    fun downloadSlotNotice(onlyPausedInTheWay: Boolean): String =
+        if (onlyPausedInTheWay) PAUSED_DOWNLOAD_SLOT_NOTICE else DOWNLOAD_SLOT_NOTICE
+
     /**
      * Sorts a free install can choose: all of them, as of 2026-08-15.
      *

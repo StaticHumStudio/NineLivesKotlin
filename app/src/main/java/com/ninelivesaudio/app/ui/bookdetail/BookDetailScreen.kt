@@ -12,6 +12,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -36,6 +37,8 @@ import com.ninelivesaudio.app.ui.bookdetail.BookDetailViewModel.DownloadButtonSt
 import com.ninelivesaudio.app.ui.components.ContainmentFrame
 import com.ninelivesaudio.app.ui.components.chapterTitleAfterOwnNumber
 import com.ninelivesaudio.app.ui.coversearch.CoverCopy
+import com.ninelivesaudio.app.ui.downloads.RemoveDownloadCopy
+import com.ninelivesaudio.app.ui.downloads.RemoveDownloadDialog
 import com.ninelivesaudio.app.ui.components.FluorescentSquareProgress
 import com.ninelivesaudio.app.ui.theme.unhinged.*
 import com.ninelivesaudio.app.ui.theme.NineLivesTheme
@@ -64,6 +67,26 @@ fun BookDetailScreen(
     LifecycleResumeEffect(bookId) {
         viewModel.onScreenResumed()
         onPauseOrDispose { }
+    }
+
+    // Held here and not in the page content, which leaves while the book
+    // reloads (every rotation does that) and would take the question with it.
+    var confirmRemoveDownload by rememberSaveable { mutableStateOf(false) }
+    if (confirmRemoveDownload && uiState.downloadState == DownloadButtonState.COMPLETED) {
+        RemoveDownloadDialog(
+            bookTitle = uiState.title,
+            onConfirm = {
+                confirmRemoveDownload = false
+                viewModel.deleteDownload()
+            },
+            onDismiss = { confirmRemoveDownload = false },
+        )
+    }
+    // Removed some other way, so the question goes for good. It must not come
+    // back by itself when the book is downloaded again.
+    val removeStillApplies = removeDownloadStillApplies(uiState.isLoading, uiState.downloadState)
+    LaunchedEffect(removeStillApplies, confirmRemoveDownload) {
+        if (!removeStillApplies) confirmRemoveDownload = false
     }
 
     Scaffold(
@@ -116,7 +139,7 @@ fun BookDetailScreen(
                     onDownload = { viewModel.downloadBook() },
                     onNavigateToUnlock = onNavigateToUnlock,
                     onNavigateToSettings = onNavigateToSettings,
-                    onDeleteDownload = { viewModel.deleteDownload() },
+                    onDeleteDownload = { confirmRemoveDownload = true },
                     onToggleHistory = { viewModel.toggleHistoryExpanded() },
                     onJumpToSession = { session ->
                         viewModel.jumpToSession(session, onReady = onNavigateToPlayer)
@@ -862,13 +885,13 @@ private fun DownloadButton(
                 contentPadding = PaddingValues(vertical = 14.dp),
             ) {
                 Icon(
-                    Icons.Outlined.CloudDone,
+                    Icons.Outlined.Delete,
                     contentDescription = null,
                     modifier = Modifier.size(20.dp),
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = "Downloaded",
+                    text = RemoveDownloadCopy.ACTION,
                     fontWeight = FontWeight.SemiBold,
                     fontSize = 16.sp,
                 )

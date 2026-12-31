@@ -265,6 +265,46 @@ class DownloadSlotResolverTest {
         assertEquals("played", DownloadSlotResolver.resolveWinner(listOf(newer, played)))
     }
 
+    // ─── Waiting books nobody has played ──────────────────────────────────────
+
+    /** The end of a trial paused a book at 54 percent for a newer one that had not started. */
+    @Test
+    fun `the unplayed waiting book with the most downloaded wins over a newer one`() {
+        val half = unfinished("half", DownloadStatus.Downloading, startedAt = 1).copy(downloadedBytes = 54)
+        val some = unfinished("some", DownloadStatus.Queued, startedAt = 2).copy(downloadedBytes = 10)
+        val newest = unfinished("newest", DownloadStatus.Queued, startedAt = 3)
+
+        assertEquals("half", DownloadSlotResolver.resolveWinner(listOf(newest, some, half)))
+        assertEquals("newest", DownloadSlotResolver.resolveWinner(listOf(newest, half.copy(downloadedBytes = 0))))
+    }
+
+    @Test
+    fun `bytes never outrank a played, finished or unpaused book`() {
+        val big = unfinished("big", DownloadStatus.Queued, startedAt = 9).copy(downloadedBytes = 999)
+
+        for (other in listOf(
+            unfinished("other", DownloadStatus.Queued, playedAt = 1, startedAt = 1),
+            candidate("other", completedAt = 1),
+            // Offline with no row left, so no bytes on record. All of it is here.
+            candidate("other", status = null),
+        )) {
+            assertEquals("$other", "other", DownloadSlotResolver.resolveWinner(listOf(big, other)))
+        }
+        val pausedBig = big.copy(downloadStatus = DownloadStatus.Paused)
+        assertEquals(
+            "other",
+            DownloadSlotResolver.resolveWinner(listOf(pausedBig, unfinished("other", DownloadStatus.Queued))),
+        )
+    }
+
+    @Test
+    fun `finished books are not ranked by size`() {
+        val large = candidate("large", completedAt = 1, startedAt = 1).copy(downloadedBytes = 999)
+        val newer = candidate("newer", completedAt = 1, startedAt = 2).copy(downloadedBytes = 5)
+
+        assertEquals("newer", DownloadSlotResolver.resolveWinner(listOf(large, newer)))
+    }
+
     @Test
     fun `a paused row over a finished copy still counts as finished`() {
         val copy = candidate("copy", status = DownloadStatus.Paused, progressUpdatedAt = 2)

@@ -20,17 +20,22 @@ import com.ninelivesaudio.app.entitlement.FreeTier
 import com.ninelivesaudio.app.service.cover.CoverPicker
 import com.ninelivesaudio.app.service.DownloadManager
 import com.ninelivesaudio.app.service.ConnectivityMonitor
+import com.ninelivesaudio.app.service.PlaybackEvent
 import com.ninelivesaudio.app.service.PlaybackManager
 import com.ninelivesaudio.app.service.RemoteMediaAccessDecision
 import com.ninelivesaudio.app.service.remoteMediaAccessDecision
+import com.ninelivesaudio.app.service.userMessage
 import com.ninelivesaudio.app.service.SettingsManager
 import com.ninelivesaudio.app.service.download.WifiOnlyCopy
 import com.ninelivesaudio.app.service.local.LocalFolderAccess
 import com.ninelivesaudio.app.ui.downloads.DELETE_REFUSED_NOTICE
 import com.ninelivesaudio.app.service.local.reconcileLocalBookAccess
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.yield
 import javax.inject.Inject
 import kotlin.math.roundToInt
 import kotlin.time.Duration
@@ -79,6 +84,40 @@ internal fun downloadButtonState(rowStatus: DownloadStatus?, bookIsDownloaded: B
         DownloadStatus.Failed -> BookDetailViewModel.DownloadButtonState.NONE
         DownloadStatus.Cancelled -> BookDetailViewModel.DownloadButtonState.NONE
     }
+
+/** How a Play tap went, and whether the player already told the user why it failed. */
+internal data class HeardLoad(val loaded: Boolean, val reasonShown: Boolean)
+
+/**
+ * Run [load] while listening to the player's [events], which the app shows as
+ * a message on any screen.
+ */
+internal suspend fun loadHearingWhy(
+    events: Flow<PlaybackEvent>,
+    load: suspend () -> Boolean,
+): HeardLoad = coroutineScope {
+    var reasonShown = false
+    // Undispatched, so it is subscribed before the load can fail. The events have no replay.
+    val listener = launch(start = CoroutineStart.UNDISPATCHED) {
+        events.collect { if (it.userMessage() != null) reasonShown = true }
+    }
+    val loaded = load()
+    // The reason is sent just before the load returns. Let the listener have its turn.
+    if (!loaded) yield()
+    listener.cancel()
+    HeardLoad(loaded, reasonShown)
+}
+
+/** The page's own line for a failed load. The player's reason is better, so it stands alone. */
+internal fun failedLoadNotice(reasonShown: Boolean): String? =
+    if (reasonShown) null else "That book could not be loaded. Check its source in Settings."
+
+/**
+ * Whether an open "Remove download?" question still has something to ask
+ * about. A page that is still loading has not said yet.
+ */
+internal fun removeDownloadStillApplies(isLoading: Boolean, downloadState: BookDetailViewModel.DownloadButtonState): Boolean =
+    isLoading || downloadState == BookDetailViewModel.DownloadButtonState.COMPLETED
 
 enum class HistoryLoadStatus { NOT_LOADED, COMPLETE, PARTIAL, FAILED }
 
@@ -450,13 +489,11 @@ class BookDetailViewModel @Inject constructor(
         }
         viewModelScope.launch {
             _uiState.update { it.copy(playbackNotice = null) }
-            val loaded = playbackManager.loadAudioBook(book)
-            if (loaded) {
+            val load = loadHearingWhy(playbackManager.events) { playbackManager.loadAudioBook(book) }
+            if (load.loaded) {
                 onReady()
             } else {
-                _uiState.update {
-                    it.copy(playbackNotice = "That book could not be loaded. Check its source in Settings.")
-                }
+                _uiState.update { it.copy(playbackNotice = failedLoadNotice(load.reasonShown)) }
             }
         }
     }
@@ -502,7 +539,7 @@ class BookDetailViewModel @Inject constructor(
                         it.copy(
                             downloadState = previous,
                             downloadProgress = 0,
-                            downloadNotice = FreeTier.DOWNLOAD_SLOT_NOTICE,
+                            downloadNotice = FreeTier.downloadSlotNotice(result.onlyPausedInTheWay),
                             downloadNoticeOffersUnlock = true,
                         )
                     }

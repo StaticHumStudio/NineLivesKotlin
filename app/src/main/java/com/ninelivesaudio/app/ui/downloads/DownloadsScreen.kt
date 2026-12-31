@@ -10,6 +10,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -42,6 +43,24 @@ fun DownloadsScreen(
     viewModel: DownloadsViewModel = hiltViewModel(),
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+
+    // The book, not its row: the row behind a card can change while the
+    // question is open.
+    var removingBookId by rememberSaveable { mutableStateOf<String?>(null) }
+    val removing = uiState.completedDownloads.firstOrNull { it.download.audioBookId == removingBookId }
+    if (removing != null) {
+        RemoveDownloadDialog(
+            bookTitle = removing.download.title,
+            onConfirm = {
+                removingBookId = null
+                viewModel.deleteDownload(removing.download.audioBookId)
+            },
+            onDismiss = { removingBookId = null },
+        )
+    }
+    // Gone from the list, so the question goes for good. It must not come back
+    // by itself when the book is downloaded again.
+    LaunchedEffect(removing == null, removingBookId) { if (removing == null) removingBookId = null }
 
     Column(
         modifier = Modifier
@@ -127,7 +146,7 @@ fun DownloadsScreen(
                     ) { item ->
                         CompletedDownloadCard(
                             item = item,
-                            onDelete = { viewModel.deleteDownload(item.download.audioBookId) },
+                            onDelete = { removingBookId = item.download.audioBookId },
                         )
                     }
                 }
@@ -504,7 +523,7 @@ private fun CompletedDownloadCard(
             ) {
                 Icon(
                     Icons.Outlined.Delete,
-                    contentDescription = "Delete download",
+                    contentDescription = RemoveDownloadCopy.iconLabel(download.title),
                     tint = NineLivesTheme.colors.archiveError.copy(alpha = 0.7f),
                     modifier = Modifier.size(20.dp),
                 )

@@ -16,7 +16,9 @@ import com.ninelivesaudio.app.data.local.entity.PlaybackProgressEntity
 import com.ninelivesaudio.app.data.remote.ApiService
 import com.ninelivesaudio.app.data.remote.AudiobookshelfApi
 import com.ninelivesaudio.app.data.remote.AuthInterceptor
+import com.ninelivesaudio.app.data.remote.dto.ApiAudioFile
 import com.ninelivesaudio.app.data.remote.dto.ApiLibraryItem
+import com.ninelivesaudio.app.data.remote.dto.ApiMedia
 import com.ninelivesaudio.app.domain.model.AppSettings
 import com.ninelivesaudio.app.domain.model.DownloadItem
 import com.ninelivesaudio.app.domain.model.DownloadStatus
@@ -24,6 +26,7 @@ import com.ninelivesaudio.app.entitlement.EntitlementCachePrefs
 import com.ninelivesaudio.app.entitlement.EntitlementPrefs
 import com.ninelivesaudio.app.entitlement.EntitlementRepository
 import com.ninelivesaudio.app.entitlement.WorkManagerTrialReminderScheduler
+import com.ninelivesaudio.app.service.DownloadManager.QueueResult
 import com.ninelivesaudio.app.service.DownloadManager.ResumeResult
 import com.ninelivesaudio.app.service.download.DownloadEngine
 import com.ninelivesaudio.app.service.download.DownloadOwnership
@@ -62,8 +65,8 @@ class DownloadManagerRowsInstrumentedTest {
     private lateinit var rows: HookedRows
     private lateinit var manager: DownloadManager
 
-    /** One entry per track list request. Completing it makes that request fail. */
-    private val fetches = Channel<CompletableDeferred<Unit>>(Channel.UNLIMITED)
+    /** One entry per track list request. Complete it with the answer, or null to make that request fail. */
+    private val fetches = Channel<CompletableDeferred<ApiLibraryItem?>>(Channel.UNLIMITED)
 
     @Before
     fun setUp() = runBlocking {
@@ -112,9 +115,21 @@ class DownloadManagerRowsInstrumentedTest {
         val fetch = nextFetch()
         manager.cancelDownload(rows.getAll().single().id)
 
-        fetch.complete(Unit)
+        fetch.complete(null)
         tap.await()
 
+        assertEquals(emptyList<DownloadItemEntity>(), rows.getAll())
+    }
+
+    @Test
+    fun aCancelledFetchThatSucceedsLaterIsNotTheFreeLimit() = runBlocking {
+        val tap = async(Dispatchers.Default) { manager.queueDownload(book("A")) }
+        val fetch = nextFetch()
+        manager.cancelDownload(rows.getAll().single().id)
+
+        fetch.complete(ApiLibraryItem(id = "A", media = ApiMedia(audioFiles = listOf(ApiAudioFile(ino = "ino")))))
+
+        assertEquals(QueueResult.Withdrawn, tap.await())
         assertEquals(emptyList<DownloadItemEntity>(), rows.getAll())
     }
 
@@ -127,11 +142,11 @@ class DownloadManagerRowsInstrumentedTest {
         val secondFetch = nextFetch()
         val secondId = rows.getAll().single().id
 
-        firstFetch.complete(Unit)
+        firstFetch.complete(null)
         first.await()
         assertEquals(mapOf(secondId to DownloadStatus.Preparing), statuses())
 
-        secondFetch.complete(Unit)
+        secondFetch.complete(null)
         second.await()
         assertEquals(mapOf(secondId to DownloadStatus.Failed), statuses())
     }
@@ -233,10 +248,9 @@ class DownloadManagerRowsInstrumentedTest {
         ) { _, method, _ -> error("Unexpected server call: ${method.name}") } as AudiobookshelfApi
         return object : AudiobookshelfApi by rest {
             override suspend fun getItem(itemId: String, expanded: Int): retrofit2.Response<ApiLibraryItem> {
-                val held = CompletableDeferred<Unit>()
+                val held = CompletableDeferred<ApiLibraryItem?>()
                 fetches.send(held)
-                held.await()
-                throw IOException("timeout")
+                return retrofit2.Response.success(held.await() ?: throw IOException("timeout"))
             }
         }
     }

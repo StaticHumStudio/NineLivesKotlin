@@ -581,31 +581,32 @@ class DownloadManager @Inject constructor(
             // entitlement drop resolved a different winner, or a stranded-claim
             // sweep cleaned it up. A blind upsert would resurrect it and put the
             // free tier over its cap.
-            val promoted = rowMutex.withLock {
+            //
+            // Null is a promoted row. Anything else is the answer for this tap.
+            val refused: QueueResult? = rowMutex.withLock {
                 // Judged before this book joins the queue: a pause that still
                 // holds another book stays, a leftover one must not trap this.
                 liftPauseIfNothingLeft()
                 slotMutex.withLock {
-                    val existing = downloadItemDao.getById(downloadId)
-                    val rowStillOurs = existing?.status == DownloadStatus.Preparing.ordinal
+                    // Gone or stopped by the user during the fetch: leave whatever is there.
+                    val held = downloadItemDao.getById(downloadId)?.status == DownloadStatus.Preparing.ordinal
+                    if (!held) return@withLock QueueResult.Withdrawn
                     // Status alone is not sufficient. An entitlement drop during the
                     // fetch can resolve a DIFFERENT winner while this row sits untouched
                     // in Preparing, and promoting it then would put a free install over
                     // its cap with the row looking perfectly legitimate.
-                    val stillTheWinner = slotStore.canClaim(audioBook.id)
-
-                    if (!rowStillOurs || !stillTheWinner) {
+                    if (!slotStore.canClaim(audioBook.id)) {
                         // Failed promotion undoes its own claim rather than leaving an
                         // orphan occupying the slot forever.
-                        if (existing != null) undoClaim(downloadId, previous)
-                        return@withLock false
+                        undoClaim(downloadId, previous)
+                        return@withLock QueueResult.BlockedByFreeSlot(slotStore.persistedWinner)
                     }
                     downloadItemDao.upsert(downloadItem.toEntity())
-                    true
+                    null
                 }
             }
             claimSettled = true
-            if (!promoted) return QueueResult.BlockedByFreeSlot(slotStore.persistedWinner)
+            if (refused != null) return refused
 
             // Respect a paused queue: the book waits until the user resumes.
             if (!downloadsPaused) enqueueDrain(replace = false)

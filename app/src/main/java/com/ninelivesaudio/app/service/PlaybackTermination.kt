@@ -231,6 +231,35 @@ internal fun seekIsUsers(appPositioning: Boolean, bookLoading: Boolean, playback
     !appPositioning && !bookLoading && playbackState != PlaybackState.LOADING
 
 /**
+ * How far a resume steps back after a pause, so the listener catches the
+ * thread again. Not at all once they moved the book themselves while it was
+ * paused ([seekIsUsers]): they just picked that spot. A new pause or a load
+ * forgets the pick, and so does the resume that used it.
+ */
+internal class ResumeRewind {
+    private var spotPicked = false
+
+    fun userSeeked() {
+        spotPicked = true
+    }
+
+    /** A new pause or a load. A seek before it no longer counts. */
+    fun reset() {
+        spotPicked = false
+    }
+
+    fun seconds(mode: String, flatSeconds: Int, pausedMs: Long): Int = when {
+        spotPicked -> 0
+        mode == "flat" -> flatSeconds
+        pausedMs < 30_000 -> 0
+        pausedMs < 120_000 -> 5
+        pausedMs < 600_000 -> 15
+        pausedMs < 3_600_000 -> 30
+        else -> 60
+    }
+}
+
+/**
  * Close a server session, after any of its listening already on the way to
  * the server lands. Closing first cut that listening off.
  */

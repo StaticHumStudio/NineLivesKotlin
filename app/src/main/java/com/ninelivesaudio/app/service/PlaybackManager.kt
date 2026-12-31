@@ -1240,6 +1240,7 @@ class PlaybackManager @Inject constructor(
                 seekTo(bookPositionOfTrack(trackDurations, index, positionMs))
             }
             wrapper.previousChapterHandler = { skipToPreviousChapter() }
+            wrapper.nextChapterHandler = { skipToNextChapter() }
             // Play and pause from the headset, notification and Android Auto
             // take the same path as the app's buttons (#118).
             wrapper.playHandler = { play() }
@@ -3387,10 +3388,24 @@ class PlaybackManager @Inject constructor(
         if (target >= 0) seekToChapter(target)
     }
 
+    /**
+     * Next from the notification, a headset or Android Auto: the start of the
+     * next chapter, or nothing in the last one. See [nextChapterTarget].
+     */
+    private fun skipToNextChapter() {
+        if (stagedLoad.book.value != null) return
+        // A book parked at its end is past its last chapter, and a stopped
+        // book has no media to move.
+        if (parkedAtEnd || (exoPlayer?.mediaItemCount ?: 0) == 0) return
+        val target = nextChapterTarget(cachedChapters, getCurrentPosition(), _duration.value)
+        if (target >= 0) seekToChapter(target)
+    }
+
     fun seekToChapter(chapterIndex: Int) {
         if (stagedLoad.book.value != null) return
         if (chapterIndex < 0 || chapterIndex >= cachedChapters.size) return
         val chapter = cachedChapters[chapterIndex]
+        val chapterStart = chapterStartMs(chapter.start).milliseconds
 
         // If the player is in STATE_ENDED, finish the terminal handoff before
         // READY can invalidate its snapshot and begin a new playback lifetime.
@@ -3407,9 +3422,9 @@ class PlaybackManager @Inject constructor(
                             player.playbackState == Player.STATE_ENDED
                     },
                 ) {
-                    seekToPosition(chapter.startTime)
-                    _position.value = chapter.startTime
-                    updateCurrentChapter(chapter.startTime)
+                    seekToPosition(chapterStart)
+                    _position.value = chapterStart
+                    updateCurrentChapter(chapterStart)
                     _currentChapter.value = chapter
                     _currentChapterIndex.value = chapterIndex
                     chapterPlayer?.currentChapter = chapter
@@ -3420,7 +3435,7 @@ class PlaybackManager @Inject constructor(
             }
             return
         }
-        seekTo(chapter.startTime)
+        seekTo(chapterStart)
         _currentChapter.value = chapter
         _currentChapterIndex.value = chapterIndex
         chapterPlayer?.currentChapter = chapter
@@ -3491,9 +3506,7 @@ class PlaybackManager @Inject constructor(
         }
 
         val previousCumulative = if (targetTrack > 0) trackDurations[targetTrack - 1] else 0.0
-        val withinTrackMs = ((posSeconds - previousCumulative) * 1000).toLong().coerceAtLeast(0)
-
-        player.seekTo(targetTrack, withinTrackMs)
+        player.seekTo(targetTrack, positionInTrackMs(position, previousCumulative))
     }
 
     private fun getCurrentPosition(): Duration {

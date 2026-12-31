@@ -64,6 +64,12 @@ class ChapterAwareForwardingPlayer(
     var previousChapterHandler: (() -> Unit)? = null
 
     /**
+     * Next chapter, routed the same way. PlaybackManager does nothing in the
+     * last chapter, whose end is the end of the book.
+     */
+    var nextChapterHandler: (() -> Unit)? = null
+
+    /**
      * Clamps a requested speed by entitlement. Set by PlaybackManager.
      *
      * The MediaSession is built on THIS player, so Android Auto, the media
@@ -112,7 +118,7 @@ class ChapterAwareForwardingPlayer(
 
     override fun getCurrentPosition(): Long {
         val ch = currentChapter ?: return parkedEndPositionMs() ?: super.getCurrentPosition()
-        val chapterStartMs = (ch.start * 1000).toLong()
+        val chapterStartMs = chapterStartMs(ch.start)
         return (absolutePositionMs - chapterStartMs).coerceAtLeast(0L)
     }
 
@@ -158,7 +164,7 @@ class ChapterAwareForwardingPlayer(
         val clamped = positionMs.coerceIn(0L, chapterDurationMs)
 
         // Convert to absolute book position
-        val chapterStartMs = (ch.start * 1000).toLong()
+        val chapterStartMs = chapterStartMs(ch.start)
         val absoluteMs = chapterStartMs + clamped
 
         val handler = seekHandler
@@ -194,14 +200,12 @@ class ChapterAwareForwardingPlayer(
     // ─── Chapter Skip (Android Auto next/previous buttons) ─────────────
 
     override fun seekToNext() {
-        val ch = currentChapter
-        val handler = seekHandler
-        if (ch == null || handler == null) {
-            super.seekToNext()
-            return
-        }
-        // Skip to end of current chapter (= start of next chapter)
-        handler((ch.end * 1000).toLong())
+        if (chapters.isEmpty()) super.seekToNext() else nextChapterHandler?.invoke()
+    }
+
+    /** Next file to the player, but in a book with chapters Next is a chapter. */
+    override fun seekToNextMediaItem() {
+        if (chapters.isEmpty()) super.seekToNextMediaItem() else nextChapterHandler?.invoke()
     }
 
     override fun seekToPrevious() {
@@ -212,14 +216,14 @@ class ChapterAwareForwardingPlayer(
             super.seekToPrevious()
             return
         }
-        val chapterStartMs = (ch.start * 1000).toLong()
+        val chapterStartMs = chapterStartMs(ch.start)
         val target = previousChapterTarget(
             currentIndex = currentChapterIndex,
             chapterCount = chapters.size,
             positionInChapterMs = absolutePositionMs - chapterStartMs,
         )
         val targetChapter = chapters.getOrNull(target)
-        handler(if (targetChapter != null) (targetChapter.start * 1000).toLong() else 0L)
+        handler(if (targetChapter != null) chapterStartMs(targetChapter.start) else 0L)
     }
 
     override fun hasNextMediaItem(): Boolean {

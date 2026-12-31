@@ -122,6 +122,14 @@ class DownloadSlotStore @Inject constructor(
         return winner == null || winner == audioBookId
     }
 
+    /**
+     * Whether a stopped download of [audioBookId] may start again. Like
+     * [canClaim], and also when only paused books are in the way: a trial that
+     * ended can leave several, and there is nothing downloaded to delete.
+     */
+    suspend fun canResume(audioBookId: String): Boolean =
+        canClaim(audioBookId) || DownloadSlotResolver.onlyPausedRivals(audioBookId, buildCandidates())
+
     private fun filesExist(localPath: String?): Boolean {
         if (localPath.isNullOrBlank()) return false
         return runCatching { File(localPath).exists() }.getOrDefault(false)
@@ -180,8 +188,15 @@ internal suspend fun assembleSlotCandidates(
         val book = offlineById[bookId]
         // The newest row wins when duplicates exist. The pre-existing queue
         // race can already have left more than one row per book on upgraded
-        // installs, and no dedupe migration runs.
-        val row = rowsByBook[bookId]?.maxByOrNull { it.startedAt ?: Long.MIN_VALUE }
+        // installs, and no dedupe migration runs. A paused one never speaks for
+        // a row that is still moving, or the book would not count as busy.
+        val rows = rowsByBook[bookId].orEmpty()
+        val newest = rows.maxByOrNull { it.startedAt ?: Long.MIN_VALUE }
+        val row = if (newest?.status == DownloadStatus.Paused) {
+            rows.firstOrNull { it.status == DownloadStatus.Preparing || isDownloadable(it.status) } ?: newest
+        } else {
+            newest
+        }
 
         SlotCandidate(
             audioBookId = bookId,

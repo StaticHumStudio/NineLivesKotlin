@@ -475,6 +475,9 @@ class DownloadManager @Inject constructor(
 
         data class ServerUnavailable(val message: String) : QueueResult
 
+        /** The user cancelled or paused it while the track list was being fetched. */
+        data object Withdrawn : QueueResult
+
         /** Local-folder books are not downloadable and never were. */
         data object NotApplicable : QueueResult
     }
@@ -543,11 +546,21 @@ class DownloadManager @Inject constructor(
                 // Converts the claim rather than adding a second row, and frees the
                 // slot in the same critical section. Failed never occupies the slot,
                 // so a book with nothing downloadable must not cost the user theirs.
-                slotMutex.withLock {
-                    downloadItemDao.upsert(failedItem.toEntity())
-                    if (slotStore.slotApplies) slotStore.resolveAndPersistWinner()
+                //
+                // Only while the claim is still there. A cancel during the fetch
+                // took it, and writing it back would show a download nobody has.
+                val claimHeld = rowMutex.withLock {
+                    slotMutex.withLock {
+                        val held = downloadItemDao.getById(downloadId)?.status == DownloadStatus.Preparing.ordinal
+                        if (held) {
+                            downloadItemDao.upsert(failedItem.toEntity())
+                            if (slotStore.slotApplies) slotStore.resolveAndPersistWinner()
+                        }
+                        held
+                    }
                 }
                 claimSettled = true
+                if (!claimHeld) return QueueResult.Withdrawn
                 _downloadFailed.tryEmit(failedItem)
                 return QueueResult.Failed(failedItem)
             }
@@ -887,7 +900,7 @@ class DownloadManager @Inject constructor(
         // another book stays, a leftover one must not trap this.
         liftPauseIfNothingLeft()
         val decision = slotMutex.withLock {
-            val decided = decideResume(row.status) { slotStore.canClaim(row.audioBookId) }
+            val decided = decideResume(row.status) { slotStore.canResume(row.audioBookId) }
             if (decided == ResumeDecision.REQUEUE) {
                 // Reset to Queued. The engine skips already-finished files on re-run.
                 downloadItemDao.upsert(row.copy(status = DownloadStatus.Queued).toEntity())

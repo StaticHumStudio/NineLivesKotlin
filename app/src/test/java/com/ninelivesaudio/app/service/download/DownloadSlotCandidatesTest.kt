@@ -106,6 +106,16 @@ class DownloadSlotCandidatesTest {
         assertEquals(false, actual.single { it.audioBookId == "book-gone" }.hasAudioBookRecord)
     }
 
+    /** Or its older row could be downloading while the book counts as paused and lets another one start. */
+    @Test
+    fun `a paused duplicate does not hide the row still in the queue`() = runBlocking {
+        for (status in listOf(DownloadStatus.Queued, DownloadStatus.Downloading, DownloadStatus.Preparing)) {
+            val rows = listOf(row("a", status, startedAt = 1), row("a", DownloadStatus.Paused, startedAt = 2))
+            val candidate = assembleSlotCandidates(mapOf("a" to rows), mapOf("a" to slot("a")), { false }, { null }).single()
+            assertEquals(status, candidate.downloadStatus)
+        }
+    }
+
     /** The pre-change builder, fed the whole library, kept here as the oracle. */
     private suspend fun formerBuilder(
         allBooks: List<SlotBookRow>,

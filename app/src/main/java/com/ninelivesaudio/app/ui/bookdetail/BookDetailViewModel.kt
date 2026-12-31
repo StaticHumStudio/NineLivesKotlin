@@ -531,6 +531,9 @@ class BookDetailViewModel @Inject constructor(
                     )
                 }
 
+                // The button already follows the row, or a newer tap's row.
+                DownloadManager.QueueResult.Withdrawn -> Unit
+
                 DownloadManager.QueueResult.NotApplicable ->
                     _uiState.update { it.copy(downloadState = previous, downloadProgress = 0) }
             }

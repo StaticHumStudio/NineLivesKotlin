@@ -52,19 +52,18 @@ class PlaybackLoadStagingTest {
     }
 
     @Test
-    fun `a load superseded before or after its tracks never publishes`() {
-        assertEquals(LoadedTracks.SUPERSEDED, loadedTracksOutcome(tracksLoaded = false, stillCurrent = true, mediaItemCount = 0))
-        assertEquals(LoadedTracks.SUPERSEDED, loadedTracksOutcome(tracksLoaded = true, stillCurrent = false, mediaItemCount = 3))
+    fun `a load superseded while its tracks were built never publishes`() {
+        assertEquals(LoadedTracks.SUPERSEDED, loadedTracksOutcome(stillCurrent = false, mediaItemCount = 3))
     }
 
     @Test
     fun `a load that built no media items is a failed load, not a finished book`() {
-        assertEquals(LoadedTracks.EMPTY, loadedTracksOutcome(tracksLoaded = true, stillCurrent = true, mediaItemCount = 0))
+        assertEquals(LoadedTracks.EMPTY, loadedTracksOutcome(stillCurrent = true, mediaItemCount = 0))
     }
 
     @Test
     fun `a load with media items is ready`() {
-        assertEquals(LoadedTracks.READY, loadedTracksOutcome(tracksLoaded = true, stillCurrent = true, mediaItemCount = 2))
+        assertEquals(LoadedTracks.READY, loadedTracksOutcome(stillCurrent = true, mediaItemCount = 2))
     }
 
     @Test

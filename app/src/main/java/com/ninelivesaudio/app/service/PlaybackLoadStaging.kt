@@ -125,8 +125,8 @@ internal enum class LoadedTracks { SUPERSEDED, EMPTY, READY }
  * with no track list whose session open and full item fetch both failed lands
  * here, so it is a failed load instead.
  */
-internal fun loadedTracksOutcome(tracksLoaded: Boolean, stillCurrent: Boolean, mediaItemCount: Int): LoadedTracks = when {
-    !tracksLoaded || !stillCurrent -> LoadedTracks.SUPERSEDED
+internal fun loadedTracksOutcome(stillCurrent: Boolean, mediaItemCount: Int): LoadedTracks = when {
+    !stillCurrent -> LoadedTracks.SUPERSEDED
     mediaItemCount == 0 -> LoadedTracks.EMPTY
     else -> LoadedTracks.READY
 }

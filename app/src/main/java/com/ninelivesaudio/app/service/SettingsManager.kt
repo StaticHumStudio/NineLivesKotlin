@@ -622,6 +622,8 @@ class SettingsManager internal constructor(
         expected: String,
         replacement: String?,
         replacementServerUrl: String,
+        // Who [replacement] signs in as, when that was known before.
+        replacementUserId: String? = null,
         // Asked under the lock, so a renewal stored just before is not undone.
         replacementTokens: () -> SessionTokens? = { null },
     ): Boolean =
@@ -640,7 +642,8 @@ class SettingsManager internal constructor(
                             editor.putString(KEY_AUTH_TOKEN, sanitized).putString(KEY_AUTH_TOKEN_SERVER_URL, replacementServerUrl)
                         }
                         editor.putTokens(sanitized.orEmpty(), if (sanitized != null) replacementTokens() else null)
-                        editor.remove(KEY_AUTH_USER_ID)
+                        // Null removes the id of the sign-in being replaced.
+                        editor.putString(KEY_AUTH_USER_ID, replacementUserId.takeIf { sanitized != null })
                         editor.commit()
                     },
                     publish = ::publishNewToken,
@@ -661,12 +664,19 @@ class SettingsManager internal constructor(
     /**
      * Record [userId] as the user [token] signs in as, only while [token] is
      * still the stored one, so a login that raced this answer keeps its own.
+     * [isAnswerCurrent] is asked under the lock. A failed login puts the token
+     * from before back, so the token alone cannot show that one ran meanwhile.
      */
-    suspend fun saveAuthUserIdIfCurrent(token: String, userId: String) = withContext(Dispatchers.IO) {
+    suspend fun saveAuthUserIdIfCurrent(
+        token: String,
+        userId: String,
+        isAnswerCurrent: () -> Boolean = { true },
+    ) = withContext(Dispatchers.IO) {
         val id = userId.trim()
         if (id.isEmpty()) return@withContext
         authTokenMutex.withLock {
             if (encryptedPrefs.getString(KEY_AUTH_TOKEN, null) != token.trim()) return@withLock
+            if (!isAnswerCurrent()) return@withLock
             encryptedPrefs.edit().putString(KEY_AUTH_USER_ID, id).commit()
         }
     }

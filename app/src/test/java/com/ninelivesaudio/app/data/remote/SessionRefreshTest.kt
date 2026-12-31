@@ -1,6 +1,7 @@
 package com.ninelivesaudio.app.data.remote
 
 import com.ninelivesaudio.app.data.remote.FakeAudiobookshelf.Companion.API_KEY
+import com.ninelivesaudio.app.data.remote.FakeAudiobookshelf.Companion.API_KEY_USER
 import com.ninelivesaudio.app.data.remote.FakeAudiobookshelf.Companion.LEGACY_TOKEN
 import com.ninelivesaudio.app.data.remote.Generation.BOTH
 import com.ninelivesaudio.app.data.remote.Generation.LEGACY
@@ -11,6 +12,10 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import okhttp3.Call
 import okhttp3.Callback
@@ -122,6 +127,207 @@ class SessionRefreshTest {
             server.expireAccessTokens()
             assertEquals(200, app.get("${server.url}/audio/track"))
         }
+    }
+
+    // ─── Checking the sign-in ────────────────────────────────────────────
+
+    @Test
+    fun `checking the sign-in is one POST that also tells who it is`() {
+        for (generation in Generation.entries) withServer(generation) { server ->
+            val app = SignedInApp()
+            assertTrue(app.api.loginWithToken(server.url, API_KEY))
+            assertEquals(API_KEY_USER, app.settings.getAuthUserId())
+            assertEquals(listOf("POST"), server.requests("/api/authorize").map { it.method })
+            assertTrue(server.requests("/api/me").isEmpty())
+        }
+    }
+
+    @Test
+    fun `without the authorize route the profile answers instead, id included`() {
+        for (status in listOf(404, 405)) withServer(BOTH) { server ->
+            server.onAuthorize = { status to "" }
+            val app = SignedInApp()
+            assertTrue(app.api.loginWithToken(server.url, API_KEY))
+            assertEquals(API_KEY_USER, app.settings.getAuthUserId())
+            assertEquals(1, server.requests("/api/me").size)
+        }
+    }
+
+    @Test
+    fun `an answer that lands after another sign-in never names that one`() {
+        for (fallback in listOf(false, true)) withServer(BOTH) { server ->
+            FakeAudiobookshelf(RENEWABLE_ONLY).use { other ->
+                val app = SignedInApp()
+                assertTrue(app.api.loginWithToken(server.url, API_KEY))
+                val entered = CountDownLatch(1)
+                val release = CountDownLatch(1)
+                val hold = { entered.countDown(); release.await(10, TimeUnit.SECONDS); Unit }
+                if (fallback) {
+                    server.onAuthorize = { 404 to "" }
+                    server.beforeMeAnswer = hold
+                } else {
+                    server.beforeAuthorizeAnswer = hold
+                }
+                runBlocking {
+                    val check = async(Dispatchers.IO) { app.api.validateTokenDetailed(forceRefresh = true) }
+                    try {
+                        assertTrue(entered.await(10, TimeUnit.SECONDS))
+                        signedIn(other, app)
+                    } finally {
+                        release.countDown()
+                    }
+                    assertEquals(TokenValidationResult.UNREACHABLE, check.await())
+                }
+                assertEquals("user-1", app.settings.getAuthUserId())
+            }
+        }
+    }
+
+    // ─── A token sign-in that gets no verdict ────────────────────────────
+
+    private suspend fun assertSignInKept(app: SignedInApp, server: FakeAudiobookshelf) {
+        for (kept in listOf(app, restarted(app))) {
+            assertEquals(server.url, kept.settings.currentSettings.serverUrl)
+            assertEquals("reader", kept.settings.currentSettings.username)
+            assertFalse(kept.settings.currentSettings.useApiToken)
+            assertEquals("user-1", kept.settings.getAuthUserId())
+            assertTrue(kept.api.isAuthenticated)
+            assertTrue(server.isLive(kept.refreshToken()))
+            assertEquals(200, kept.get("${server.url}/audio/track"))
+        }
+        server.expireAccessTokens()
+        assertEquals(200, restarted(app).get("${server.url}/audio/track"))
+    }
+
+    @Test
+    fun `an unreachable token sign-in puts the working one back`() = withServer(RENEWABLE_ONLY) { server ->
+        val closed = FakeAudiobookshelf(BOTH).also { it.close() }
+        FakeAudiobookshelf(BOTH).use { failing ->
+            failing.onAuthorize = { 503 to "" }
+            for (address in listOf(closed.url, failing.url)) {
+                val app = signedIn(server)
+                assertFalse(app.api.loginWithToken(address, API_KEY))
+                assertEquals(
+                    "Could not reach the server to check the token. Your previous sign-in was kept.",
+                    app.api.lastError,
+                )
+                assertSignInKept(app, server)
+            }
+        }
+    }
+
+    @Test
+    fun `a first token sign-in made while unreachable completes later`() = withServer(BOTH) { server ->
+        server.onAuthorize = { 503 to "" }
+        val app = SignedInApp()
+        assertFalse(app.api.loginWithToken(server.url, API_KEY))
+        assertFalse("previous" in app.api.lastError.orEmpty())
+        assertEquals(API_KEY, app.settings.getAuthToken())
+        assertNull(app.settings.getAuthUserId())
+
+        server.onAuthorize = null
+        val next = restarted(app)
+        assertTrue(next.api.isAuthenticated)
+        assertEquals(TokenValidationResult.VALID, next.api.validateTokenDetailed())
+        assertEquals(API_KEY_USER, next.settings.getAuthUserId())
+    }
+
+    @Test
+    fun `a refused token gives back who was signed in`() = withServer(RENEWABLE_ONLY) { server ->
+        val app = signedIn(server)
+        assertFalse(app.api.loginWithToken(server.url, "revoked-key"))
+        assertSignInKept(app, server)
+    }
+
+    @Test
+    fun `an unreachable token sign-in gives back the tokens renewed meanwhile`() = withServer(RENEWABLE_ONLY) { server ->
+        FakeAudiobookshelf(BOTH).use { other ->
+            val app = signedIn(server)
+            server.expireAccessTokens()
+            val refreshing = CountDownLatch(1)
+            val attemptStored = CountDownLatch(1)
+            server.beforeRefreshAnswer = { refreshing.countDown(); attemptStored.await(10, TimeUnit.SECONDS) }
+            val pool = Executors.newSingleThreadExecutor()
+            try {
+                val waiting = pool.submit<Int> { app.get("${server.url}/audio/track") }
+                assertTrue(refreshing.await(10, TimeUnit.SECONDS))
+                other.onAuthorize = {
+                    attemptStored.countDown()
+                    waiting.get(10, TimeUnit.SECONDS)
+                    503 to ""
+                }
+                assertFalse(app.api.loginWithToken(other.url, API_KEY))
+            } finally {
+                attemptStored.countDown()
+                pool.shutdownNow()
+            }
+            assertEquals(1, server.requests("/auth/refresh").size)
+            assertSignInKept(app, server)
+        }
+    }
+
+    @Test
+    fun `leaving the screen during a token sign-in puts the working one back`() = withServer(RENEWABLE_ONLY) { server ->
+        FakeAudiobookshelf(BOTH).use { other ->
+            val app = signedIn(server)
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            other.beforeAuthorizeAnswer = { entered.countDown(); release.await(10, TimeUnit.SECONDS) }
+            runBlocking {
+                val attempt = launch(Dispatchers.IO) { app.api.loginWithToken(other.url, API_KEY) }
+                assertTrue(entered.await(10, TimeUnit.SECONDS))
+                attempt.cancelAndJoin()
+            }
+            release.countDown()
+            assertSignInKept(app, server)
+        }
+    }
+
+    @Test
+    fun `settings that will not save do not cost the working sign-in`() = withServer(RENEWABLE_ONLY) { server ->
+        FakeAudiobookshelf(BOTH).use { other ->
+            val app = signedIn(server)
+            other.onAuthorize = { app.prefs.failNextCommit = true; 503 to "" }
+            assertFalse(app.api.loginWithToken(other.url, API_KEY))
+            assertFalse("nothing to promise here", "was kept" in app.api.lastError.orEmpty())
+            assertSignInKept(restarted(app), server)
+        }
+    }
+
+    /** The tried account's profile can arrive once the sign-in it was asked under is back. */
+    @Test
+    fun `the tried account's id never lands on the sign-in put back`() = withServer(LEGACY) { server ->
+        val app = signedIn(server)
+        val tokenRead = CountDownLatch(1)
+        val attemptInUse = CountDownLatch(1)
+        val profileAsked = CountDownLatch(1)
+        val signInBack = CountDownLatch(1)
+        app.prefs.afterRead = { key ->
+            if (key == "auth_token") {
+                app.prefs.afterRead = {}
+                tokenRead.countDown()
+                attemptInUse.await(10, TimeUnit.SECONDS)
+            }
+        }
+        server.onAuthorize = {
+            attemptInUse.countDown()
+            profileAsked.await(10, TimeUnit.SECONDS)
+            503 to ""
+        }
+        server.beforeMeAnswer = { profileAsked.countDown(); signInBack.await(10, TimeUnit.SECONDS) }
+        val pool = Executors.newSingleThreadExecutor()
+        try {
+            val profile = pool.submit { runBlocking { app.api.fetchAllUserProgressOrNull() } }
+            assertTrue(tokenRead.await(10, TimeUnit.SECONDS))
+            assertFalse(app.api.loginWithToken(server.url, API_KEY))
+            signInBack.countDown()
+            profile.get(10, TimeUnit.SECONDS)
+        } finally {
+            listOf(attemptInUse, profileAsked, signInBack).forEach { it.countDown() }
+            pool.shutdownNow()
+        }
+        assertEquals(API_KEY, server.requests("/api/me").single().bearer)
+        assertEquals("user-1", app.settings.getAuthUserId())
     }
 
     // ─── Renewal is invisible to the app ─────────────────────────────────
@@ -376,7 +582,29 @@ class SessionRefreshTest {
         assertTrue(app.api.isCurrentAuthSession(session))
         assertEquals(TokenValidationResult.VALID, app.api.validateTokenDetailed(forceRefresh = true))
         assertEquals(200, restarted(app).get("${server.url}/audio/track"))
-        assertEquals(1, server.requests("/auth/refresh").size)
+        // Asked twice before it is believed, and never again.
+        assertEquals(2, server.requests("/auth/refresh").size)
+    }
+
+    /** Dropping to the old token for good would sign the user out once the server moves to 3.0. */
+    @Test
+    fun `one false refusal on 2_x keeps the renewable sign-in`() = withServer(BOTH) { server ->
+        for (second in listOf(null, 500 to "")) {
+            val app = signedIn(server)
+            server.expireAccessTokens()
+            val asked = AtomicInteger()
+            server.onRefresh = { if (asked.incrementAndGet() == 1) 401 to FakeAudiobookshelf.REFUSED else second }
+            assertEquals(200, app.get("${server.url}/audio/track"))
+            assertEquals(2, asked.get())
+            assertTrue(server.isLive(app.refreshToken()))
+
+            server.onRefresh = null
+            app.elapsedMs += 11 * 60_000
+            server.generation = RENEWABLE_ONLY
+            server.expireAccessTokens()
+            assertEquals(200, app.get("${server.url}/audio/track"))
+            server.generation = BOTH
+        }
     }
 
     @Test

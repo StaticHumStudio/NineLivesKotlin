@@ -23,9 +23,9 @@ interface AudiobookshelfApi {
     @GET("ping")
     suspend fun ping(): Response<Unit>
 
-    /** Lightweight authenticated check for token validity (no profile payload). */
-    @GET("api/authorize")
-    suspend fun authorize(): Response<Unit>
+    /** Checks the sign-in and says who it is. The answer is the one a login gets, without new tokens. */
+    @POST("api/authorize")
+    suspend fun authorize(): Response<LoginResponse>
 
     // ─── User / Me ───────────────────────────────────────────────────────
 

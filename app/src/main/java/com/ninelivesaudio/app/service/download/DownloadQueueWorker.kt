@@ -92,8 +92,16 @@ class DownloadQueueWorker(
         // a placeholder base URL and no auth token. Load settings + token here
         // (idempotent) so restored downloads hit the real server and survive,
         // instead of failing against http://localhost with no auth.
-        deps.settingsManager().loadSettings()
-        deps.apiService().initializeFromSettings()
+        val settingsReadable = settingsReadyForDrain(
+            loadSettings = {
+                deps.settingsManager().loadSettings()
+                deps.apiService().initializeFromSettings()
+            },
+            storageUnavailable = { deps.settingsManager().storageUnavailable.value },
+            // Same stand down as a refused foreground service: the rows wait for the next app open.
+            standDown = { deps.downloadManager().onForegroundLost(run) },
+        )
+        if (!settingsReadable) return Result.success()
 
         val dao = deps.downloadItemDao()
         val books = deps.audioBookDao()
@@ -204,4 +212,20 @@ class DownloadQueueWorker(
     companion object {
         private const val TAG = "DownloadQueueWorker"
     }
+}
+
+/**
+ * Loads what a drain needs. False when settings storage cannot be read, after
+ * [standDown]. Without the server address and login every queued book would use
+ * up its retries and be marked Failed, so the drain must not touch any.
+ */
+internal suspend fun settingsReadyForDrain(
+    loadSettings: suspend () -> Unit,
+    storageUnavailable: () -> Boolean,
+    standDown: suspend () -> Unit,
+): Boolean {
+    loadSettings()
+    if (!storageUnavailable()) return true
+    standDown()
+    return false
 }

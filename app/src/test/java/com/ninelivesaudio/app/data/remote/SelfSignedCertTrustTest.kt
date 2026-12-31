@@ -106,6 +106,39 @@ class SelfSignedCertTrustTest {
     }
 
     @Test
+    fun `on refuses when the stored fingerprint cannot be read`() {
+        allow = true
+        var saved = 0
+        val unreadable = TofuServerTrust(
+            serverUrl = { "https://abs.local:13378" },
+            trustedFingerprint = { throw SecurityException("Could not decrypt value") },
+            saveFingerprint = { _, _ -> saved++ },
+            log = { _, _ -> },
+        )
+        try {
+            unreadable.checkServerTrusted(arrayOf(certA), "RSA")
+            fail("an unreadable fingerprint counted as first contact")
+        } catch (e: CertificateException) {
+            assertTrue(e.cause is SecurityException)
+        }
+        assertFalse(unreadable.verify("abs.local", session(certA)))
+        assertEquals("nothing may be enrolled over the unreadable one", 0, saved)
+    }
+
+    @Test
+    fun `on still accepts first contact when only the enrollment write fails`() {
+        allow = true
+        val unwritable = TofuServerTrust(
+            serverUrl = { "https://abs.local:13378" },
+            trustedFingerprint = { null },
+            saveFingerprint = { _, _ -> throw SecurityException("Could not encrypt value") },
+            log = { _, _ -> },
+        )
+        unwritable.checkServerTrusted(arrayOf(certA), "RSA")
+        assertTrue(unwritable.verify("abs.local", session(certA)))
+    }
+
+    @Test
     fun `flipping the pref takes effect on the next handshake`() {
         val trust = gatedTrust()
         allow = true

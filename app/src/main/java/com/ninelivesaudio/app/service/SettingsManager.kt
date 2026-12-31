@@ -28,16 +28,25 @@ import javax.inject.Singleton
 
 private const val TAG = "SettingsManager"
 
-private fun openEncryptedPrefs(context: Context): SharedPreferences =
-    EncryptedSharedPreferences.create(
+private const val SECURE_PREFS_NAME = "nine_lives_secure_prefs"
+
+private fun openEncryptedPrefs(context: Context): SharedPreferences {
+    // Android keeps a prefs file in memory once it has been read, so a Retry
+    // after a failed open would meet the same bad copy forever. This flag only
+    // makes Android read the file again if it changed on disk since. On the
+    // first open it changes nothing.
+    @Suppress("DEPRECATION")
+    context.getSharedPreferences(SECURE_PREFS_NAME, Context.MODE_MULTI_PROCESS)
+    return EncryptedSharedPreferences.create(
         context,
-        "nine_lives_secure_prefs",
+        SECURE_PREFS_NAME,
         MasterKey.Builder(context)
             .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
             .build(),
         EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
         EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
     )
+}
 
 internal fun requireSuccessfulSettingsCommit(committed: Boolean) {
     check(committed) { "Encrypted settings commit failed" }
@@ -475,6 +484,12 @@ class SettingsManager internal constructor(
         private const val KEY_TRUSTED_CERT_FINGERPRINT_PREFIX = "trusted_cert_fingerprint_"
     }
 
+    /**
+     * The pinned certificate of [host], or null when none was ever saved.
+     *
+     * Throws when storage cannot be read, on purpose. Null means first contact,
+     * so answering null here would trust any certificate.
+     */
     fun getTrustedCertificateFingerprint(host: String): String? {
         val normalizedHost = host.trim().lowercase()
         if (normalizedHost.isEmpty()) return null
@@ -633,9 +648,9 @@ class SettingsManager internal constructor(
         _authTokenVersion.update { it + 1 }
     }
 
-    /** The signed-in Audiobookshelf user's id, or null when not known yet. */
+    /** The signed-in Audiobookshelf user's id, or null when not known yet or not readable. */
     fun getAuthUserId(): String? =
-        encryptedPrefs.getString(KEY_AUTH_USER_ID, null)?.takeIf { it.isNotBlank() }
+        readOrNull(KEY_AUTH_USER_ID)?.takeIf { it.isNotBlank() }
 
     /**
      * Record [userId] as the user [token] signs in as, only while [token] is
@@ -650,15 +665,34 @@ class SettingsManager internal constructor(
         }
     }
 
-    fun getCurrentPlaybackBookId(): String? =
-        encryptedPrefs.getString(KEY_CURRENT_PLAYBACK_BOOK_ID, null)
-
-    fun saveCurrentPlaybackBookId(bookId: String) {
-        encryptedPrefs.edit().putString(KEY_CURRENT_PLAYBACK_BOOK_ID, bookId).commit()
+    /** The stored value, or null when storage cannot be read. Only for values where "not known" is a safe answer. */
+    private fun readOrNull(key: String): String? = try {
+        encryptedPrefs.getString(key, null)
+    } catch (e: Exception) {
+        Log.e(TAG, "Could not read $key", e)
+        null
     }
 
+    /** The book to restore at launch, or null when there is none or it cannot be read. */
+    fun getCurrentPlaybackBookId(): String? = readOrNull(KEY_CURRENT_PLAYBACK_BOOK_ID)
+
+    /** Best effort. The player calls this on the main thread, and a storage fault must not stop playback. */
+    fun saveCurrentPlaybackBookId(bookId: String) =
+        editCurrentPlaybackBook { putString(KEY_CURRENT_PLAYBACK_BOOK_ID, bookId) }
+
     fun clearCurrentPlaybackBookId() {
-        encryptedPrefs.edit().remove(KEY_CURRENT_PLAYBACK_BOOK_ID).commit()
+        // The stored book was never read in this state, so a player stopping
+        // now is not the listener letting go of it.
+        if (_storageUnavailable.value) return
+        editCurrentPlaybackBook { remove(KEY_CURRENT_PLAYBACK_BOOK_ID) }
+    }
+
+    private fun editCurrentPlaybackBook(change: SharedPreferences.Editor.() -> Unit) {
+        try {
+            encryptedPrefs.edit().apply(change).commit()
+        } catch (e: Exception) {
+            Log.e(TAG, "Could not store the current book", e)
+        }
     }
 
     // ─── Device ID ────────────────────────────────────────────────────────
@@ -668,8 +702,20 @@ class SettingsManager internal constructor(
      * Generated as a random UUID on first call and persisted in encrypted storage.
      * Used as `deviceId` in Audiobookshelf playback sessions instead of [android.os.Build.MODEL]
      * which is not unique per device (e.g., all Pixel 8 phones share the same model string).
+     *
+     * While storage cannot be read, answers [temporaryDeviceId], which is never stored.
      */
-    fun getDeviceId(): String {
+    fun getDeviceId(): String = try {
+        storedDeviceId()
+    } catch (e: Exception) {
+        Log.e(TAG, "Device id unreadable, using a temporary one", e)
+        temporaryDeviceId
+    }
+
+    /** Stands in for the real device id until this process ends or storage answers. */
+    private val temporaryDeviceId by lazy { UUID.randomUUID().toString() }
+
+    private fun storedDeviceId(): String {
         val existing = encryptedPrefs.getString(KEY_DEVICE_ID, null)
         if (existing != null) return existing
 

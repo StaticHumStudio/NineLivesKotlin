@@ -218,4 +218,26 @@ class PlaybackGenerationTest {
         assertEquals(12.seconds, probe.position)
         assertEquals(90.seconds, probe.duration)
     }
+
+    @Test
+    fun `the startup restore gives way to a load that is still looking its book up`() = runBlocking {
+        val owner = PlaybackLoadOwner()
+        val autoLoad = owner.newRequest()
+
+        assertNull(owner.newRestoreRequest(playerHasBook = false))
+        assertTrue("the listener's load still gets the player", owner.claim(autoLoad))
+        assertTrue(owner.isCurrent(autoLoad))
+        assertNull("and keeps it", owner.newRestoreRequest(playerHasBook = true))
+    }
+
+    @Test
+    fun `the startup restore runs on an idle player and a later load still wins`() = runBlocking {
+        val owner = PlaybackLoadOwner()
+        owner.abandon(owner.newRequest()) // A load that ended without a book.
+
+        val restore = owner.newRestoreRequest(playerHasBook = false)!!
+        val tap = owner.newRequest()
+        assertTrue(owner.claim(tap))
+        assertFalse(owner.claim(restore))
+    }
 }

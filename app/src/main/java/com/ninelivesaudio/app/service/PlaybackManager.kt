@@ -248,6 +248,15 @@ internal class PlaybackLoadOwner {
         (++nextRequest).also(pendingRequests::add)
     }
 
+    /**
+     * A request for the startup restore, or null when the listener got there
+     * first: a book is loaded or loading ([playerHasBook]), or a load is still
+     * looking its book up. One step, so no load can slip in between.
+     */
+    fun newRestoreRequest(playerHasBook: Boolean): Long? = synchronized(ownerLock) {
+        if (playerHasBook || pendingRequests.isNotEmpty()) null else newRequest()
+    }
+
     suspend fun claim(request: Long): Boolean {
         while (true) {
             val observedChange = requestChanges.value
@@ -1352,7 +1361,11 @@ class PlaybackManager @Inject constructor(
         }
     }
 
-    /** Restore the last current item after ordinary process death, always paused. */
+    /**
+     * Restore the last current item after ordinary process death, always paused.
+     * Does nothing when a book is already loaded or on its way, for example from
+     * Android Auto while startup was still waiting for settings storage.
+     */
     suspend fun restoreCurrentItem(): Boolean = try {
         restoreCurrentItemOwned()
     } finally {
@@ -1370,7 +1383,8 @@ class PlaybackManager @Inject constructor(
     }
 
     private suspend fun restoreCurrentItemOwned(): Boolean {
-        return withNewLoadRequest { loadRequest ->
+        val playerHasBook = _currentBook.value != null || stagedLoad.book.value != null
+        return withNewLoadRequest(playbackLoadOwner.newRestoreRequest(playerHasBook)) { loadRequest ->
             val persistedBookId = settingsManager.getCurrentPlaybackBookId()
                 ?: return@withNewLoadRequest false
             val storedBook = withContext(Dispatchers.IO) {
@@ -1411,8 +1425,11 @@ class PlaybackManager @Inject constructor(
         }
     }
 
-    private suspend fun withNewLoadRequest(block: suspend (Long) -> Boolean): Boolean {
-        val loadRequest = playbackLoadOwner.newRequest()
+    private suspend fun withNewLoadRequest(
+        loadRequest: Long? = playbackLoadOwner.newRequest(),
+        block: suspend (Long) -> Boolean,
+    ): Boolean {
+        if (loadRequest == null) return false
         return try {
             block(loadRequest)
         } finally {

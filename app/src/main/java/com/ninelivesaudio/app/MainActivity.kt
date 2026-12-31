@@ -244,6 +244,8 @@ class MainActivity : ComponentActivity() {
                 if (storageUnavailable) {
                     SettingsStorageUnavailableScreen(
                         onRetry = {
+                            // A load that works also lets NineLivesApp finish
+                            // the startup it held back while storage was out.
                             lifecycleScope.launch { settingsManager.loadSettings() }
                         },
                     )

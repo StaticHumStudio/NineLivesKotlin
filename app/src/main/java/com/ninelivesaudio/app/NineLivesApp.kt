@@ -15,7 +15,6 @@ import com.ninelivesaudio.app.entitlement.BillingManager
 import com.ninelivesaudio.app.entitlement.EntitlementRepository
 import com.ninelivesaudio.app.service.DownloadManager
 import com.ninelivesaudio.app.service.PlaybackManager
-import com.ninelivesaudio.app.service.PlaybackState
 import com.ninelivesaudio.app.service.ConnectivityMonitor
 import com.ninelivesaudio.app.service.SettingsManager
 import com.ninelivesaudio.app.service.SyncManager
@@ -247,11 +246,7 @@ class NineLivesApp : Application(), ImageLoaderFactory {
         // Downloads Android stopped in the background pick up again when
         // the app is open and the server answers.
         appScope.launch { downloadManager.restartQueueOnAppOpen() }
-        // After an outage this can run long after launch, with a book already
-        // loaded from Android Auto. That one stays.
-        if (shouldRestoreAtStartup(playbackManager.currentBook.value != null, playbackManager.playbackState.value)) {
-            playbackManager.restoreCurrentItem()
-        }
+        playbackManager.restoreCurrentItem()
         syncManager.start()
         // Widgets redraw on the app's own events from here on. Skipped
         // while the widgets are switched off for a release.
@@ -304,7 +299,3 @@ internal suspend fun startUpOnceSettingsAreReadable(
     storageUnavailable.first { unavailable -> !unavailable }
     bringUp()
 }
-
-/** Startup puts the last book back only when nothing is loaded or loading. */
-internal fun shouldRestoreAtStartup(hasBook: Boolean, playbackState: PlaybackState): Boolean =
-    !hasBook && playbackState == PlaybackState.STOPPED

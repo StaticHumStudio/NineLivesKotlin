@@ -4,8 +4,8 @@ import android.content.ContextWrapper
 import android.content.SharedPreferences
 import com.ninelivesaudio.app.data.remote.MemoryPrefs
 import com.ninelivesaudio.app.domain.model.AppSettings
+import com.ninelivesaudio.app.service.download.settingsReadyForDrain
 import com.ninelivesaudio.app.startUpOnceSettingsAreReadable
-import com.ninelivesaudio.app.shouldRestoreAtStartup
 import java.io.File
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
@@ -162,9 +162,22 @@ class StorageOutageTest {
     }
 
     @Test
-    fun `startup restores a book only while the player has none`() {
-        assertTrue(shouldRestoreAtStartup(hasBook = false, playbackState = PlaybackState.STOPPED))
-        assertFalse(shouldRestoreAtStartup(hasBook = true, playbackState = PlaybackState.STOPPED))
-        assertFalse(shouldRestoreAtStartup(hasBook = false, playbackState = PlaybackState.LOADING))
+    fun `a download drain stands down during an outage and runs after it`() = runBlocking {
+        signedInDisk()
+        broken = true
+        val settings = manager()
+        var stoodDown = 0
+        suspend fun ready() = settingsReadyForDrain(
+            loadSettings = { settings.loadSettings() },
+            storageUnavailable = { settings.storageUnavailable.value },
+            standDown = { stoodDown++ },
+        )
+
+        assertFalse(ready())
+        assertEquals(1, stoodDown)
+
+        broken = false
+        assertTrue(ready())
+        assertEquals(1, stoodDown)
     }
 }

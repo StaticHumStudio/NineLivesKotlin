@@ -21,6 +21,10 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import kotlinx.coroutines.runBlocking
+import okhttp3.Headers
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -37,7 +41,10 @@ class RefusedDeliveryTest {
     private val refused = """{"id":"s","success":false,"statusCode":403,"error":"User does not have access to this library item"}"""
     private val gone = """{"id":"s","success":false,"error":"Media item not found"}"""
 
-    private class Phone(app: SignedInApp) {
+    private class Phone(val app: SignedInApp) {
+        /** Runs when a session has been written to the phone's database. */
+        @Volatile var onSessionSaved: () -> Unit = {}
+        val clock = ServerClock(app.settings)
         val rows = CopyOnWriteArrayList<PendingProgressEntity>()
         val sessions = CopyOnWriteArrayList<OfflineListeningSessionEntity>()
 
@@ -62,6 +69,7 @@ class RefusedDeliveryTest {
                     "upsert" -> (args[0] as OfflineListeningSessionEntity).let { new ->
                         sessions.removeIf { it.id == new.id }
                         sessions += new
+                        onSessionSaved()
                     }
                     "deleteById" -> sessions.removeIf { it.id == args[0] }
                     "deleteForItemForUser" -> sessions.removeIf { it.itemId == args[0] && it.userId == args[1] }
@@ -71,7 +79,7 @@ class RefusedDeliveryTest {
             serverRecordDao = dao { name, _ -> if (name.startsWith("held")) emptyList<String>() else Unit },
             audioBookDao = dao { name, _ -> if (name == "getProgressStates") emptyList<Any>() else null },
             apiService = app.api,
-            serverClock = ServerClock(app.settings),
+            serverClock = clock,
             accountScope = ProgressAccountScope(app.settings, app.api),
         )
 
@@ -291,37 +299,195 @@ class RefusedDeliveryTest {
         assertEquals(1, server.sessionSyncs.size)
     }
 
+    private val created = 1_794_694_000_000L
+    private fun created(at: Double, lastUpdate: Long = created) =
+        200 to """{"libraryItemId":"book","currentTime":$at,"isFinished":false,"startedAt":$created,"lastUpdate":$lastUpdate}"""
+
+    /** A newer session refused for its id while [Phone]'s older one lands. Answers the newer one as listened to. */
+    private fun Phone.newerRefusedOlderLands(server: FakeAudiobookshelf, afterRead: String = keptOwn): OfflineListeningSessionEntity {
+        listenedTo("book")
+        val newer = sessions.single()
+        sessions += newer.copy(id = "older", currentTime = 40.0, updatedAt = newer.updatedAt - 3_600_000)
+        server.onSession = { id ->
+            val read = server.requests("/api/me/progress/book").isNotEmpty()
+            if (id == newer.id) notOurs else if (read) afterRead else keptOwn
+        }
+        return newer
+    }
+
+    private fun FakeAudiobookshelf.progressWrites() = requests("/api/me/progress/book").count { it.method == "PATCH" }
+
+    /** The id, date and listening time of each session in the last sync. */
+    private fun FakeAudiobookshelf.lastSync() = requests("/api/session/local-all").last().body.let { body ->
+        fun all(field: String) = Regex(""""$field":"?([^",}]+)""").findAll(body).map { it.groupValues[1] }.toList()
+        // The device info in the same request has none of these.
+        Triple(all("id"), all("updatedAt").map { it.toLong() }, all("timeListening").map { it.toDouble() })
+    }
+
     /**
      * The server takes the older of two sessions and refuses the newer one's
      * id. It dates the progress it creates by now, so the newer spot loses to
-     * the phone's own older one when it goes again.
+     * the phone's own older one when it goes again. It then goes dated as the
+     * progress just read, which the server refuses if anything newer landed.
      */
     @Test
     fun `a newer spot does not lose to our own older session`() {
-        val created = 1_794_694_000_000L
-        fun held(at: Double, lastUpdate: Long) =
-            200 to """{"libraryItemId":"book","currentTime":$at,"isFinished":false,"startedAt":$created,"lastUpdate":$lastUpdate}"""
         listOf(
-            held(40.0, created) to 1,
+            created(40.0) to true,
             // Another device moved it since, or put it somewhere else.
-            held(40.0, created + 5_000) to 0,
-            held(700.0, created) to 0,
-        ).forEach { (answer, writes) ->
+            created(40.0, lastUpdate = created + 5_000) to false,
+            created(700.0) to false,
+        ).forEach { (answer, goesAgain) ->
             onPhone { server, phone ->
-                phone.listenedTo("book")
-                val newer = phone.sessions.single()
-                phone.sessions += newer.copy(id = "older", currentTime = 40.0, updatedAt = newer.updatedAt - 3_600_000)
-                server.onSession = { id -> if (id == newer.id) notOurs else keptOwn }
-                server.onProgress = { method, _ -> if (method == "PATCH") 200 to "" else answer }
+                val newer = phone.newerRefusedOlderLands(server)
+                server.onProgress = { _, _ -> answer }
 
                 assertTrue(phone.flush())
 
-                val sent = server.requests("/api/me/progress/book").filter { it.method == "PATCH" }
-                assertEquals(writes, sent.size)
-                assertTrue(sent.all { "\"currentTime\":90.0" in it.body && "\"isFinished\":false" in it.body })
+                assertEquals(if (goesAgain) 3 else 2, server.sessionSyncs.size)
+                assertEquals(0, server.progressWrites())
                 assertEquals(0 to 0, phone.unsent("book"))
+                if (goesAgain) {
+                    val (ids, dates, listened) = server.lastSync()
+                    val renamed = newer.underNewId("user-1").id
+                    assertEquals(listOf(renamed, renamed), ids)
+                    // Its own date goes last, so the listening stays on its own day.
+                    assertEquals(listOf(created, 1_794_693_600_000L), dates)
+                    assertEquals(listOf(60.0, 60.0), listened)
+                }
             }
         }
+    }
+
+    @Test
+    fun `the date sent again is the server's own when the phone's clock is wrong`() = onPhone { server, phone ->
+        // The phone runs a day ahead.
+        val (phoneMs, serverDate) = 1_794_780_000_500L to java.util.Date(1_794_780_000_000L - 86_400_000L)
+        phone.clock.observe(
+            Response.Builder().request(Request.Builder().url(server.url).build()).protocol(Protocol.HTTP_1_1)
+                .code(200).message("OK").headers(Headers.Builder().set("Date", serverDate).build())
+                .sentRequestAtMillis(phoneMs).receivedResponseAtMillis(phoneMs).build(),
+            elapsedNowMs = 0L,
+        )
+        phone.newerRefusedOlderLands(server)
+        server.onProgress = { _, _ -> created(40.0) }
+        assertTrue(phone.flush())
+        assertEquals(listOf(created, 1_794_693_600_000L - 86_400_000L), server.lastSync().second)
+    }
+
+    @Test
+    fun `a newer spot that gets no answer when it goes again stays queued`() = onPhone { server, phone ->
+        phone.newerRefusedOlderLands(server, afterRead = "no answer")
+        server.onProgress = { _, _ -> created(40.0) }
+        assertFalse(phone.flush())
+        assertEquals(1 to 0, phone.unsent("book"))
+        assertEquals(0, server.progressWrites())
+    }
+
+    // ─── Another user signs in while a delivery runs ─────────────────────
+
+    private fun Phone.otherUserSignsIn(server: FakeAudiobookshelf) = runBlocking {
+        assertTrue(app.api.loginWithToken(server.url, FakeAudiobookshelf.API_KEY))
+        assertEquals(FakeAudiobookshelf.API_KEY_USER, app.settings.getAuthUserId())
+    }
+
+    private fun FakeAudiobookshelf.sentAsOtherUser() = seen.filter {
+        it.bearer == FakeAudiobookshelf.API_KEY && (it.path == "/api/session/local-all" || it.method == "PATCH")
+    }.map { it.path }
+
+    private fun Phone.partlySent() {
+        listenedTo("book")
+        sessions[0] = sessions[0].copy(syncedTimeListening = 45.0)
+    }
+
+    @Test
+    fun `a user who signs in before the first send is not sent the last user's listening`() = onPhone { server, phone ->
+        phone.partlySent()
+        val before = phone.sessions.toList()
+        server.onSession = { notOurs }
+        server.beforePingAnswer = { server.beforePingAnswer = {}; phone.otherUserSignsIn(server) }
+
+        assertFalse(phone.flush())
+
+        assertEquals(FakeAudiobookshelf.API_KEY_USER, phone.app.settings.getAuthUserId())
+        assertEquals(emptyList<String>(), server.sentAsOtherUser())
+        assertEquals(before, phone.sessions.toList())
+        assertEquals(1 to 1, phone.unsent("book"))
+    }
+
+    @Test
+    fun `an answer that arrives after another user signed in changes nothing on the phone`() {
+        listOf(notOurs, refused, gone, keptOwn).forEach { answer ->
+            onPhone { server, phone ->
+                phone.partlySent()
+                val before = phone.sessions.toList()
+                server.onSession = { phone.otherUserSignsIn(server); answer }
+
+                assertFalse(phone.flush())
+
+                assertEquals(emptyList<String>(), server.sentAsOtherUser())
+                assertEquals(before, phone.sessions.toList())
+                assertEquals(1 to 1, phone.unsent("book"))
+                assertFalse(phone.repository.serverSaidGone("book"))
+            }
+        }
+    }
+
+    @Test
+    fun `a user who signs in just before the new id goes out is not sent it`() = onPhone { server, phone ->
+        phone.listenedTo("book")
+        server.onSession = { id -> notOurs.takeIf { id == "session-book" } }
+        phone.onSessionSaved = { phone.onSessionSaved = {}; phone.otherUserSignsIn(server) }
+
+        assertFalse(phone.flush())
+
+        assertEquals(emptyList<String>(), server.sentAsOtherUser())
+        assertEquals(1 to 1, phone.unsent("book"))
+        assertEquals("user-1", phone.sessions.single().userId)
+    }
+
+    @Test
+    fun `a user who signs in while the server's progress is read gets no write`() {
+        onPhone { server, phone ->
+            phone.finished("book")
+            server.sessionFailures["book"] = keptOwn
+            server.onProgress = { method, _ ->
+                if (method == "GET") phone.otherUserSignsIn(server)
+                progress(3_600.0)
+            }
+            assertFalse(phone.flush())
+            assertEquals(emptyList<String>(), server.sentAsOtherUser())
+            assertEquals(1, phone.unsent("book").first)
+        }
+        onPhone { server, phone ->
+            phone.newerRefusedOlderLands(server)
+            server.onProgress = { _, _ -> phone.otherUserSignsIn(server); created(40.0) }
+            assertFalse(phone.flush())
+            assertEquals(emptyList<String>(), server.sentAsOtherUser())
+            assertEquals(1, phone.unsent("book").first)
+        }
+    }
+
+    @Test
+    fun `a user the phone has to ask the server for is delivered, and one it cannot find is not`() = onPhone { server, phone ->
+        phone.listenedTo("book")
+        suspend fun forgetUser() = phone.app.settings.run {
+            val token = getAuthToken()!!
+            saveAuthToken(token, server.url, getSessionTokens(token))
+            assertEquals(null, getAuthUserId())
+        }
+        forgetUser()
+        assertTrue(phone.flush())
+        assertEquals(0 to 0, phone.unsent("book"))
+        assertEquals(1, server.sessionSyncs.size)
+
+        phone.listenedTo("book")
+        forgetUser()
+        server.expireAccessTokens()
+        server.onRefresh = { 500 to "" }
+        assertFalse(phone.flush())
+        assertEquals(1 to 1, phone.unsent("book"))
+        assertEquals(1, server.sessionSyncs.size)
     }
 
     @Test

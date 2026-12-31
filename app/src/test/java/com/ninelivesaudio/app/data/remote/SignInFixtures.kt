@@ -60,6 +60,8 @@ internal class FakeAudiobookshelf(@Volatile var generation: Generation) : Closea
     @Volatile var onAuthorize: (() -> Pair<Int, String>?)? = null
     /** Runs before /api/me is answered. */
     @Volatile var beforeMeAnswer: () -> Unit = {}
+    /** Runs before /ping is answered. */
+    @Volatile var beforePingAnswer: () -> Unit = {}
 
     /** Answers for the offline session sync, by book. A book not listed is taken. */
     val sessionFailures = ConcurrentHashMap<String, String>()
@@ -108,6 +110,7 @@ internal class FakeAudiobookshelf(@Volatile var generation: Generation) : Closea
         seen += Seen(path, bearer, refresh, body, exchange.requestMethod)
         if (path == "/api/authorize") beforeAuthorizeAnswer()
         if (path == "/api/me") beforeMeAnswer()
+        if (path == "/ping") beforePingAnswer()
         val standIn = if (path == "/api/authorize") onAuthorize?.invoke() else null
         val (status, answer) = when {
             standIn != null -> standIn

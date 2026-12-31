@@ -885,10 +885,18 @@ class ProgressRepository @Inject constructor(
             return ItemDelivery.DELIVERED
         }
 
+        // Requests carry whoever is signed in when they go out. If that stops
+        // being [owner], nothing goes, and an answer already on its way says
+        // nothing about [owner]'s listening. Null for both, and everything stays.
+        suspend fun <T : Any> asOwner(call: suspend () -> T): T? {
+            if (accountScope.known() != owner) return null
+            return withTimeoutOrNull(PROGRESS_SERVER_CALL_TIMEOUT) { call() }
+                ?.takeIf { accountScope.known() == owner }
+        }
+
         suspend fun send(sessions: List<OfflineListeningSessionEntity>): LocalSessionSync =
-            withTimeoutOrNull(PROGRESS_SERVER_CALL_TIMEOUT) {
-                apiService.syncLocalSessions(sessions.map { it.toApiLocalSession(shiftMs = shiftMs) })
-            } ?: LocalSessionSync.Unavailable
+            asOwner { apiService.syncLocalSessions(sessions.map { it.toApiLocalSession(shiftMs = shiftMs) }) }
+                ?: LocalSessionSync.Unavailable
 
         var outcome = send(plan.sessions)
         val notOurs = (outcome as? LocalSessionSync.OwnedByAnother)?.indexes.orEmpty()
@@ -950,22 +958,32 @@ class ProgressRepository @Inject constructor(
                     val carrier = plan.sessions[carrierIndex]
                     val finished = latest.isFinished == 1
                     val older = stored.filter { it.id != carrier.id && it.updatedAt < carrier.updatedAt }
-                    val mustWrite = when {
-                        outcome.progressSynced.getOrNull(carrierIndex) == true -> finished
-                        !finished && older.isEmpty() -> false
-                        else -> when (val read = readServerProgressWithin(itemId)) {
-                            is ServerProgressRead.Found ->
-                                (finished && serverLacksOurFinishedMark(read.progress, carrier.currentTime)) ||
-                                    serverHasOnlyOurOlderSpot(read, older)
-                            ServerProgressRead.Missing -> false
-                            ServerProgressRead.Unavailable -> return ItemDelivery.UNAVAILABLE
+                    val landed = outcome.progressSynced.getOrNull(carrierIndex) == true
+                    var mustMark = landed && finished
+                    if (!landed && (finished || older.isNotEmpty())) {
+                        when (val read = asOwner { apiService.readUserProgress(itemId) }) {
+                            is ServerProgressRead.Found -> {
+                                val onlyOlder = serverHasOnlyOurOlderSpot(read, older)
+                                val readAtMs = read.progress.lastUpdate
+                                if (finished) {
+                                    mustMark = onlyOlder || serverLacksOurFinishedMark(read.progress, carrier.currentTime)
+                                } else if (onlyOlder && readAtMs != null) {
+                                    // Dated as what was just read, the server
+                                    // takes the spot only if nothing newer came
+                                    // since. Its own date follows, so the
+                                    // listening stays on the day it happened.
+                                    // Same id and time, so it counts once.
+                                    val again = send(listOf(carrier.copy(updatedAt = readAtMs - shiftMs), carrier))
+                                    if (again !is LocalSessionSync.Delivered) return ItemDelivery.UNAVAILABLE
+                                }
+                            }
+                            ServerProgressRead.Missing -> Unit
+                            ServerProgressRead.Unavailable, null -> return ItemDelivery.UNAVAILABLE
                         }
                     }
-                    if (mustWrite) {
-                        val written = withTimeoutOrNull(PROGRESS_SERVER_CALL_TIMEOUT) {
-                            apiService.updateProgress(itemId, latest.currentTime, finished, carrier.duration)
-                        } ?: false
-                        if (!written) return ItemDelivery.UNAVAILABLE
+                    if (mustMark) {
+                        val marked = asOwner { apiService.updateProgress(itemId, latest.currentTime, true, carrier.duration) }
+                        if (marked != true) return ItemDelivery.UNAVAILABLE
                     }
                 }
                 if (currentRows.isNotEmpty()) acknowledgeRows()

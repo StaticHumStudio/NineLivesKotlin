@@ -288,6 +288,7 @@ class ApiService @Inject constructor(
                 var previousToken: String? = null
                 var previousTokens: SessionTokens? = null
                 var previousUserId: String? = null
+                var previousVerified = true
                 var previousTokenServerUrl = previousSettings.serverUrl
                 var attemptedToken: String? = null
                 suspend fun restorePreviousSettings() {
@@ -298,6 +299,7 @@ class ApiService @Inject constructor(
                             replacement = previousToken,
                             replacementServerUrl = previousTokenServerUrl,
                             replacementUserId = previousUserId,
+                            replacementVerified = previousVerified,
                             replacementTokens = { newestTokens(previousToken, previousTokens) },
                         )
                     }
@@ -306,6 +308,7 @@ class ApiService @Inject constructor(
                     previousToken = settingsManager.getAuthToken()
                     previousTokens = previousToken?.let { settingsManager.getSessionTokens(it) }
                     previousUserId = settingsManager.getAuthUserId()
+                    previousVerified = previousToken?.let { settingsManager.isAuthTokenUnverified(it) } != true
                     previousToken?.let { settingsManager.persistAuthTokenServerBinding(it, previousSettings.serverUrl) }
                     previousTokenServerUrl = settingsManager.getAuthTokenServerUrl() ?: previousSettings.serverUrl
                     val normalizedUrl = normalizeServerUrl(serverUrl)
@@ -393,14 +396,24 @@ class ApiService @Inject constructor(
                 val previousToken = settingsManager.getAuthToken()
                 val previousTokens = previousToken?.let { settingsManager.getSessionTokens(it) }
                 val previousUserId = settingsManager.getAuthUserId()
+                val previousVerified = previousToken?.let { settingsManager.isAuthTokenUnverified(it) } != true
+                val restorePreviousAuth = authInterceptor.restorePoint()
+                // A token kept from an earlier attempt that got no answer may
+                // be the typo the user is correcting now. Only a sign-in some
+                // server has accepted wins over this attempt.
+                val hadWorkingSignIn = previousToken != null && previousVerified
+                var attemptStored = false
                 val previousTokenServerUrl = settingsManager.getAuthTokenServerUrl() ?: previousSettings.serverUrl
                 val normalizedToken = token.trim()
-                fun putRuntimeAuthBack(token: String?) =
-                    authInterceptor.setToken(token, previousTokenServerUrl, newestTokens(token, previousTokens))
                 suspend fun putStoredTokenBack(expected: String, token: String?) {
-                    val restored = settingsManager.replaceAuthTokenIfCurrent(expected, token, previousTokenServerUrl, previousUserId) {
-                        newestTokens(token, previousTokens)
-                    }
+                    val restored = settingsManager.replaceAuthTokenIfCurrent(
+                        expected = expected,
+                        replacement = token,
+                        replacementServerUrl = previousTokenServerUrl,
+                        replacementUserId = previousUserId,
+                        replacementVerified = previousVerified,
+                        replacementTokens = { newestTokens(token, previousTokens) },
+                    )
                     check(restored) { "Auth session changed during token rollback" }
                 }
                 // Also when the screen that asked is gone: the attempt is on disk by then.
@@ -411,7 +424,7 @@ class ApiService @Inject constructor(
                         readStoredToken = { settingsManager.getAuthToken() },
                         replaceStoredToken = ::putStoredTokenBack,
                         restorePreviousSettings = { settingsManager.updateSettings { keepingLatestListenerChoices(previousSettings, it) } },
-                        restoreRuntimeAuth = ::putRuntimeAuthBack,
+                        restoreRuntimeAuth = { restorePreviousAuth() },
                         recordMutation = { recordAuthMutation() },
                     )
                 }
@@ -428,8 +441,9 @@ class ApiService @Inject constructor(
                     applyAuthTokenMutation(
                         updateRuntimeAuth = { authInterceptor.setToken(normalizedToken, normalizedUrl) },
                         recordMutation = { recordAuthMutation() },
-                        persistSecureStorage = { settingsManager.saveAuthToken(normalizedToken, normalizedUrl) },
+                        persistSecureStorage = { settingsManager.saveAuthToken(normalizedToken, normalizedUrl, verified = false) },
                     )
+                    attemptStored = true
 
                     when (validateTokenDetailed(forceRefresh = true, tokenOverride = normalizedToken)) {
                         TokenValidationResult.VALID -> {
@@ -449,10 +463,10 @@ class ApiService @Inject constructor(
                             false
                         }
                         TokenValidationResult.UNREACHABLE -> {
-                            // No verdict. A sign-in that was there before comes
-                            // back. A first one is kept, so it works once the
-                            // server is reachable.
-                            val kept = previousToken != null && runCatching { putPreviousSignInBack() }
+                            // No verdict. A working sign-in from before comes
+                            // back. Without one the attempt is kept, so it
+                            // works once the server is reachable.
+                            val kept = hadWorkingSignIn && runCatching { putPreviousSignInBack() }
                                 .onFailure { e -> Log.e(TAG, "loginWithToken: Rollback failed after no answer", e) }
                                 .getOrDefault(false)
                             lastError = if (kept) {
@@ -464,8 +478,9 @@ class ApiService @Inject constructor(
                         }
                     }
                 } catch (e: Exception) {
-                    // Leaving the screen is no verdict either, so a first sign-in stays.
-                    if (previousToken != null || e !is CancellationException) {
+                    // Once the attempt is stored, only leaving the screen gets
+                    // here. That is no verdict either.
+                    if (hadWorkingSignIn || !attemptStored) {
                         runCatching { putPreviousSignInBack() }.exceptionOrNull()?.let(e::addSuppressed)
                     }
                     lastError = formatConnectionError(e)
@@ -663,12 +678,13 @@ class ApiService @Inject constructor(
                     if (!isCurrent()) return@withContext TokenValidationResult.UNREACHABLE
                     if (result == TokenValidationResult.VALID) {
                         try {
+                            settingsManager.markAuthTokenVerified(token, ::isCurrent)
                             rememberSignedInUser(token, userId, ::isCurrent)
                         } catch (cancellation: CancellationException) {
                             throw cancellation
                         } catch (e: Exception) {
-                            // The verdict stands. The id is asked for again when it is needed.
-                            Log.w(TAG, "validateToken: Could not store the user id", e)
+                            // The verdict stands. The next check stores this again.
+                            Log.w(TAG, "validateToken: Could not store what the server said", e)
                         }
                     }
                     cacheValidation(session, result)

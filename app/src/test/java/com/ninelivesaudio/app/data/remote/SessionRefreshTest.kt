@@ -233,6 +233,77 @@ class SessionRefreshTest {
     }
 
     @Test
+    fun `a corrected token sign-in is not undone in favour of one that never worked`() = withServer(BOTH) { server ->
+        val typo = FakeAudiobookshelf(BOTH).also { it.close() }.url
+        server.onAuthorize = { 503 to "" }
+        for (restart in listOf(false, true)) for (leave in listOf(false, true)) {
+            var app = SignedInApp()
+            assertFalse(app.api.loginWithToken(typo, "typo"))
+            if (restart) app = restarted(app)
+            if (leave) {
+                val entered = CountDownLatch(1)
+                val release = CountDownLatch(1)
+                server.beforeAuthorizeAnswer = { entered.countDown(); release.await(10, TimeUnit.SECONDS) }
+                runBlocking {
+                    val attempt = launch(Dispatchers.IO) { app.api.loginWithToken(server.url, API_KEY) }
+                    assertTrue(entered.await(10, TimeUnit.SECONDS))
+                    attempt.cancelAndJoin()
+                }
+                release.countDown()
+                server.beforeAuthorizeAnswer = {}
+            } else {
+                assertFalse(app.api.loginWithToken(server.url, API_KEY))
+                assertFalse("was kept" in app.api.lastError.orEmpty())
+            }
+            val next = restarted(app)
+            assertEquals(API_KEY, next.settings.getAuthToken())
+            assertEquals(server.url, next.settings.currentSettings.serverUrl)
+            assertEquals(200, next.get("${server.url}/audio/track"))
+        }
+    }
+
+    @Test
+    fun `a kept token counts as working once any answer accepted it`() {
+        val accepted: List<suspend (SignedInApp) -> Unit> = listOf(
+            { assertEquals(TokenValidationResult.VALID, it.api.validateTokenDetailed()) },
+            { assertTrue(it.api.fetchAllUserProgressOrNull() != null) },
+        )
+        for (accept in accepted) withServer(BOTH) { server ->
+            server.onAuthorize = { 503 to "" }
+            val first = SignedInApp()
+            assertFalse(first.api.loginWithToken(server.url, API_KEY))
+            // An answer that names nobody is a verdict too.
+            server.onAuthorize = { 200 to "{}" }
+            val app = restarted(first).also { accept(it) }
+
+            server.onAuthorize = { 503 to "" }
+            val later = restarted(app)
+            assertFalse(later.api.loginWithToken(server.url, "typo"))
+            assertTrue("was kept" in later.api.lastError.orEmpty())
+            assertEquals(API_KEY, restarted(later).settings.getAuthToken())
+        }
+    }
+
+    @Test
+    fun `a sign-in without the mark counts as working`() = withServer(BOTH) { server ->
+        // An older install with a token and no user id, and a password sign-in over a kept token.
+        val prefs = MemoryPrefs()
+        prefs.edit().putString("auth_token", API_KEY).putString("auth_token_server_url", server.url)
+            .putString("app_settings", """{"serverUrl":"${server.url}"}""").commit()
+        val old = SignedInApp(prefs).also { it.api.initializeFromSettings() }
+        server.onAuthorize = { 503 to "" }
+        assertFalse(old.api.loginWithToken(server.url, "typo"))
+        assertEquals(API_KEY, restarted(old).settings.getAuthToken())
+
+        val app = SignedInApp()
+        assertFalse(app.api.loginWithToken(server.url, LEGACY_TOKEN))
+        signedIn(server, app)
+        val session = app.settings.getAuthToken()
+        assertFalse(app.api.loginWithToken(server.url, "typo"))
+        assertEquals(session, restarted(app).settings.getAuthToken())
+    }
+
+    @Test
     fun `a refused token gives back who was signed in`() = withServer(RENEWABLE_ONLY) { server ->
         val app = signedIn(server)
         assertFalse(app.api.loginWithToken(server.url, "revoked-key"))

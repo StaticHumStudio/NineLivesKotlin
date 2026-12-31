@@ -484,6 +484,9 @@ class SettingsManager internal constructor(
         // The Audiobookshelf user the stored token signs in as. Removed with
         // every token change, so it never outlives the session it came from.
         private const val KEY_AUTH_USER_ID = "auth_user_id"
+        // The token itself while no server has ever accepted it. A sign-in
+        // stored before this existed has no mark, and counts as working.
+        private const val KEY_AUTH_UNVERIFIED = "auth_unverified_token"
         private const val KEY_SETTINGS = "app_settings"
         private const val KEY_DEVICE_ID = "device_id"
         private const val KEY_CURRENT_PLAYBACK_BOOK_ID = "current_playback_book_id"
@@ -584,6 +587,7 @@ class SettingsManager internal constructor(
         token: String,
         serverUrl: String,
         tokens: SessionTokens? = null,
+        verified: Boolean = true,
     ) = withContext(Dispatchers.IO) {
         authTokenMutex.withLock {
             persistAuthTokenChange(
@@ -597,6 +601,7 @@ class SettingsManager internal constructor(
                     }
                     editor.putTokens(sanitized.orEmpty(), tokens.takeIf { sanitized != null })
                     editor.remove(KEY_AUTH_USER_ID)
+                    editor.putString(KEY_AUTH_UNVERIFIED, sanitized.takeIf { !verified })
                     editor.commit()
                 },
                 publish = ::publishNewToken,
@@ -611,7 +616,7 @@ class SettingsManager internal constructor(
                 commit = {
                     encryptedPrefs.edit().remove(KEY_AUTH_TOKEN).remove(KEY_AUTH_TOKEN_SERVER_URL)
                         .putTokens("", null)
-                        .remove(KEY_AUTH_USER_ID).commit()
+                        .remove(KEY_AUTH_USER_ID).remove(KEY_AUTH_UNVERIFIED).commit()
                 },
                 publish = { _hasAuthToken.value = it },
             )
@@ -624,6 +629,7 @@ class SettingsManager internal constructor(
         replacementServerUrl: String,
         // Who [replacement] signs in as, when that was known before.
         replacementUserId: String? = null,
+        replacementVerified: Boolean = true,
         // Asked under the lock, so a renewal stored just before is not undone.
         replacementTokens: () -> SessionTokens? = { null },
     ): Boolean =
@@ -644,6 +650,7 @@ class SettingsManager internal constructor(
                         editor.putTokens(sanitized.orEmpty(), if (sanitized != null) replacementTokens() else null)
                         // Null removes the id of the sign-in being replaced.
                         editor.putString(KEY_AUTH_USER_ID, replacementUserId.takeIf { sanitized != null })
+                        editor.putString(KEY_AUTH_UNVERIFIED, sanitized.takeIf { !replacementVerified })
                         editor.commit()
                     },
                     publish = ::publishNewToken,
@@ -677,7 +684,20 @@ class SettingsManager internal constructor(
         authTokenMutex.withLock {
             if (encryptedPrefs.getString(KEY_AUTH_TOKEN, null) != token.trim()) return@withLock
             if (!isAnswerCurrent()) return@withLock
-            encryptedPrefs.edit().putString(KEY_AUTH_USER_ID, id).commit()
+            // The server naming the user is also the server accepting the token.
+            encryptedPrefs.edit().putString(KEY_AUTH_USER_ID, id).remove(KEY_AUTH_UNVERIFIED).commit()
+        }
+    }
+
+    /** Whether [token] was kept without any server ever having accepted it. */
+    internal fun isAuthTokenUnverified(token: String): Boolean = readOrNull(KEY_AUTH_UNVERIFIED) == token
+
+    /** The server accepted [token]. The same rules as [saveAuthUserIdIfCurrent] apply. */
+    internal suspend fun markAuthTokenVerified(token: String, isAnswerCurrent: () -> Boolean) = withContext(Dispatchers.IO) {
+        authTokenMutex.withLock {
+            if (encryptedPrefs.getString(KEY_AUTH_UNVERIFIED, null) != token) return@withLock
+            if (encryptedPrefs.getString(KEY_AUTH_TOKEN, null) != token || !isAnswerCurrent()) return@withLock
+            encryptedPrefs.edit().remove(KEY_AUTH_UNVERIFIED).commit()
         }
     }
 

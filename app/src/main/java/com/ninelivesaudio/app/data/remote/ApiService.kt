@@ -8,6 +8,7 @@ import com.ninelivesaudio.app.service.SettingsManager
 import com.ninelivesaudio.app.service.keepingLatestListenerChoices
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -227,8 +228,12 @@ internal suspend fun rollbackFailedTokenLogin(
     if (storedToken != attemptedToken && storedToken != previousToken) return false
     restoreRuntimeAuth(previousToken)
     recordMutation()
-    restorePreviousSettings()
-    if (storedToken == attemptedToken) replaceStoredToken(attemptedToken, previousToken)
+    try {
+        restorePreviousSettings()
+    } finally {
+        // Settings that will not save must not leave the attempted token stored.
+        if (storedToken == attemptedToken) replaceStoredToken(attemptedToken, previousToken)
+    }
     return true
 }
 
@@ -282,6 +287,8 @@ class ApiService @Inject constructor(
                 val restorePreviousAuth = authInterceptor.restorePoint()
                 var previousToken: String? = null
                 var previousTokens: SessionTokens? = null
+                var previousUserId: String? = null
+                var previousVerified = true
                 var previousTokenServerUrl = previousSettings.serverUrl
                 var attemptedToken: String? = null
                 suspend fun restorePreviousSettings() {
@@ -291,6 +298,8 @@ class ApiService @Inject constructor(
                             expected = it,
                             replacement = previousToken,
                             replacementServerUrl = previousTokenServerUrl,
+                            replacementUserId = previousUserId,
+                            replacementVerified = previousVerified,
                             replacementTokens = { newestTokens(previousToken, previousTokens) },
                         )
                     }
@@ -298,6 +307,8 @@ class ApiService @Inject constructor(
                 try {
                     previousToken = settingsManager.getAuthToken()
                     previousTokens = previousToken?.let { settingsManager.getSessionTokens(it) }
+                    previousUserId = settingsManager.getAuthUserId()
+                    previousVerified = previousToken?.let { settingsManager.isAuthTokenUnverified(it) } != true
                     previousToken?.let { settingsManager.persistAuthTokenServerBinding(it, previousSettings.serverUrl) }
                     previousTokenServerUrl = settingsManager.getAuthTokenServerUrl() ?: previousSettings.serverUrl
                     val normalizedUrl = normalizeServerUrl(serverUrl)
@@ -384,15 +395,38 @@ class ApiService @Inject constructor(
                 val previousSettings = settingsManager.currentSettings
                 val previousToken = settingsManager.getAuthToken()
                 val previousTokens = previousToken?.let { settingsManager.getSessionTokens(it) }
+                val previousUserId = settingsManager.getAuthUserId()
+                val previousVerified = previousToken?.let { settingsManager.isAuthTokenUnverified(it) } != true
+                val restorePreviousAuth = authInterceptor.restorePoint()
+                // A token kept from an earlier attempt that got no answer may
+                // be the typo the user is correcting now. Only a sign-in some
+                // server has accepted wins over this attempt.
+                val hadWorkingSignIn = previousToken != null && previousVerified
+                var attemptStored = false
                 val previousTokenServerUrl = settingsManager.getAuthTokenServerUrl() ?: previousSettings.serverUrl
                 val normalizedToken = token.trim()
-                fun putRuntimeAuthBack(token: String?) =
-                    authInterceptor.setToken(token, previousTokenServerUrl, newestTokens(token, previousTokens))
                 suspend fun putStoredTokenBack(expected: String, token: String?) {
-                    val restored = settingsManager.replaceAuthTokenIfCurrent(expected, token, previousTokenServerUrl) {
-                        newestTokens(token, previousTokens)
-                    }
+                    val restored = settingsManager.replaceAuthTokenIfCurrent(
+                        expected = expected,
+                        replacement = token,
+                        replacementServerUrl = previousTokenServerUrl,
+                        replacementUserId = previousUserId,
+                        replacementVerified = previousVerified,
+                        replacementTokens = { newestTokens(token, previousTokens) },
+                    )
                     check(restored) { "Auth session changed during token rollback" }
+                }
+                // Also when the screen that asked is gone: the attempt is on disk by then.
+                suspend fun putPreviousSignInBack(): Boolean = withContext(NonCancellable) {
+                    rollbackFailedTokenLogin(
+                        previousToken = previousToken,
+                        attemptedToken = normalizedToken,
+                        readStoredToken = { settingsManager.getAuthToken() },
+                        replaceStoredToken = ::putStoredTokenBack,
+                        restorePreviousSettings = { settingsManager.updateSettings { keepingLatestListenerChoices(previousSettings, it) } },
+                        restoreRuntimeAuth = { restorePreviousAuth() },
+                        recordMutation = { recordAuthMutation() },
+                    )
                 }
                 try {
                     previousToken?.let { settingsManager.persistAuthTokenServerBinding(it, previousSettings.serverUrl) }
@@ -407,8 +441,9 @@ class ApiService @Inject constructor(
                     applyAuthTokenMutation(
                         updateRuntimeAuth = { authInterceptor.setToken(normalizedToken, normalizedUrl) },
                         recordMutation = { recordAuthMutation() },
-                        persistSecureStorage = { settingsManager.saveAuthToken(normalizedToken, normalizedUrl) },
+                        persistSecureStorage = { settingsManager.saveAuthToken(normalizedToken, normalizedUrl, verified = false) },
                     )
+                    attemptStored = true
 
                     when (validateTokenDetailed(forceRefresh = true, tokenOverride = normalizedToken)) {
                         TokenValidationResult.VALID -> {
@@ -417,45 +452,37 @@ class ApiService @Inject constructor(
                         }
                         TokenValidationResult.INVALID -> {
                             // Wrapped in runCatching: an uncaught rollback failure
-                            // here (e.g. the check() below) falls through to the
+                            // here (e.g. the check() above) falls through to the
                             // outer catch, which re-runs rollback and replaces the
                             // real "Invalid API token" verdict with a confusing
                             // "Auth session changed during token rollback" message.
-                            runCatching {
-                                rollbackFailedTokenLogin(
-                                    previousToken = previousToken,
-                                    attemptedToken = normalizedToken,
-                                    readStoredToken = { settingsManager.getAuthToken() },
-                                    replaceStoredToken = ::putStoredTokenBack,
-                                    restorePreviousSettings = { settingsManager.updateSettings { keepingLatestListenerChoices(previousSettings, it) } },
-                                    restoreRuntimeAuth = ::putRuntimeAuthBack,
-                                    recordMutation = { recordAuthMutation() },
-                                )
-                            }.onFailure { e ->
+                            runCatching { putPreviousSignInBack() }.onFailure { e ->
                                 Log.e(TAG, "loginWithToken: Rollback failed after an invalid token", e)
                             }
                             lastError = "Invalid API token"
                             false
                         }
                         TokenValidationResult.UNREACHABLE -> {
-                            // Could not reach the server to verify. Keep the token
-                            // so the session works once the server is reachable.
-                            lastError = "Could not reach server to verify the token. Check the URL and your connection, then try again."
+                            // No verdict. A working sign-in from before comes
+                            // back. Without one the attempt is kept, so it
+                            // works once the server is reachable.
+                            val kept = hadWorkingSignIn && runCatching { putPreviousSignInBack() }
+                                .onFailure { e -> Log.e(TAG, "loginWithToken: Rollback failed after no answer", e) }
+                                .getOrDefault(false)
+                            lastError = if (kept) {
+                                "Could not reach the server to check the token. Your previous sign-in was kept."
+                            } else {
+                                "Could not reach server to verify the token. Check the URL and your connection, then try again."
+                            }
                             false
                         }
                     }
                 } catch (e: Exception) {
-                    runCatching {
-                        rollbackFailedTokenLogin(
-                            previousToken = previousToken,
-                            attemptedToken = normalizedToken,
-                            readStoredToken = { settingsManager.getAuthToken() },
-                            replaceStoredToken = ::putStoredTokenBack,
-                            restorePreviousSettings = { settingsManager.updateSettings { keepingLatestListenerChoices(previousSettings, it) } },
-                            restoreRuntimeAuth = ::putRuntimeAuthBack,
-                            recordMutation = { recordAuthMutation() },
-                        )
-                    }.exceptionOrNull()?.let(e::addSuppressed)
+                    // Once the attempt is stored, only leaving the screen gets
+                    // here. That is no verdict either.
+                    if (hadWorkingSignIn || !attemptStored) {
+                        runCatching { putPreviousSignInBack() }.exceptionOrNull()?.let(e::addSuppressed)
+                    }
                     lastError = formatConnectionError(e)
                     false
                 }
@@ -638,7 +665,7 @@ class ApiService @Inject constructor(
                     if (!isCurrent()) return@withContext TokenValidationResult.UNREACHABLE
                     getCachedValidation(session, forceRefresh)?.let { return@withContext it }
 
-                    val answer = validateTokenWithLightweightEndpoint()
+                    val (answer, userId) = askWhoIsSignedIn()
                     // While the server still renews this sign-in, a refusal is
                     // about something else (a proxy, a slow restart). Only the
                     // refresh being refused ends it, and that leaves the
@@ -649,6 +676,17 @@ class ApiService @Inject constructor(
                         answer
                     }
                     if (!isCurrent()) return@withContext TokenValidationResult.UNREACHABLE
+                    if (result == TokenValidationResult.VALID) {
+                        try {
+                            settingsManager.markAuthTokenVerified(token, ::isCurrent)
+                            rememberSignedInUser(token, userId, ::isCurrent)
+                        } catch (cancellation: CancellationException) {
+                            throw cancellation
+                        } catch (e: Exception) {
+                            // The verdict stands. The next check stores this again.
+                            Log.w(TAG, "validateToken: Could not store what the server said", e)
+                        }
+                    }
                     cacheValidation(session, result)
                     result
                 }
@@ -659,29 +697,19 @@ class ApiService @Inject constructor(
         }
     }
 
-    private suspend fun validateTokenWithLightweightEndpoint(): TokenValidationResult {
-        val response = try {
-            api.authorize()
-        } catch (e: Exception) {
-            return TokenValidationResult.UNREACHABLE
-        }
-
+    /** The server's verdict on the sign-in, and the user id when it named one. */
+    private suspend fun askWhoIsSignedIn(): Pair<TokenValidationResult, String?> = try {
+        val response = api.authorize()
         // Some Audiobookshelf servers may not expose /api/authorize.
-        // Fall back to /api/me (heavier payload), but cached/debounced above.
+        // Fall back to /api/me, cached/debounced above.
         if (response.code() == 404 || response.code() == 405) {
-            return fallbackValidateTokenViaProfileSync()
+            val profile = api.getMe()
+            classifyValidationStatus(profile.code()) to profile.body()?.id
+        } else {
+            classifyValidationStatus(response.code()) to response.body()?.user?.id
         }
-
-        return classifyValidationStatus(response.code())
-    }
-
-    private suspend fun fallbackValidateTokenViaProfileSync(): TokenValidationResult {
-        val response = try {
-            api.getMe()
-        } catch (e: Exception) {
-            return TokenValidationResult.UNREACHABLE
-        }
-        return classifyValidationStatus(response.code())
+    } catch (e: Exception) {
+        TokenValidationResult.UNREACHABLE to null
     }
 
     private fun getCachedValidation(session: AuthSessionIdentity, forceRefresh: Boolean): TokenValidationResult? {
@@ -1127,11 +1155,12 @@ class ApiService @Inject constructor(
      */
     suspend fun fetchAllUserProgressOrNull(): List<UserProgress>? = withContext(Dispatchers.IO) {
         try {
+            val generation = authGeneration
             val token = settingsManager.getAuthToken()
             val response = api.getMe()
             if (!response.isSuccessful) return@withContext null
             val body = response.body() ?: return@withContext null
-            rememberSignedInUser(token, body.id)
+            rememberSignedInUser(token, body.id) { generation == authGeneration }
             body.mediaProgress.orEmpty()
                 .filter { it.libraryItemId.isNotEmpty() }
                 .map { p ->
@@ -1158,6 +1187,7 @@ class ApiService @Inject constructor(
     suspend fun fetchSignedInUserId(): String? = withContext(Dispatchers.IO) {
         settingsManager.getAuthUserId()?.let { return@withContext it }
         try {
+            val generation = authGeneration
             val token = settingsManager.getAuthToken()?.takeIf { it.isNotBlank() } ?: return@withContext null
             val response = api.getMe()
             if (!response.isSuccessful) {
@@ -1165,7 +1195,7 @@ class ApiService @Inject constructor(
                 return@withContext null
             }
             val id = response.body()?.id?.trim()?.takeIf { it.isNotEmpty() } ?: return@withContext null
-            rememberSignedInUser(token, id)
+            rememberSignedInUser(token, id) { generation == authGeneration }
             // Only an id recorded for the token still in use counts.
             settingsManager.getAuthUserId()
         } catch (cancellation: CancellationException) {
@@ -1175,9 +1205,9 @@ class ApiService @Inject constructor(
         }
     }
 
-    private suspend fun rememberSignedInUser(token: String?, userId: String?) {
+    private suspend fun rememberSignedInUser(token: String?, userId: String?, isAnswerCurrent: () -> Boolean) {
         if (token.isNullOrBlank() || userId.isNullOrBlank()) return
-        settingsManager.saveAuthUserIdIfCurrent(token, userId)
+        settingsManager.saveAuthUserIdIfCurrent(token, userId, isAnswerCurrent)
     }
 
     // ─── Listening Sessions ──────────────────────────────────────────────

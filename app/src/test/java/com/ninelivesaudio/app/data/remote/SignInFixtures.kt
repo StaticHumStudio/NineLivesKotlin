@@ -32,7 +32,7 @@ internal enum class Generation {
 
 /** A loopback server that answers the sign-in routes the way each [generation] does. */
 internal class FakeAudiobookshelf(@Volatile var generation: Generation) : Closeable {
-    class Seen(val path: String, val bearer: String?, val refreshToken: String?, val body: String)
+    class Seen(val path: String, val bearer: String?, val refreshToken: String?, val body: String, val method: String)
 
     private val threads = Executors.newCachedThreadPool()
     private val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
@@ -56,6 +56,10 @@ internal class FakeAudiobookshelf(@Volatile var generation: Generation) : Closea
     @Volatile var redirectTo = ""
     /** Runs before /api/authorize is answered. */
     @Volatile var beforeAuthorizeAnswer: () -> Unit = {}
+    /** Stands in for /api/authorize when set, whatever the bearer. Null from it means answer normally. */
+    @Volatile var onAuthorize: (() -> Pair<Int, String>?)? = null
+    /** Runs before /api/me is answered. */
+    @Volatile var beforeMeAnswer: () -> Unit = {}
 
     /** Answers for the offline session sync, by book. A book not listed is taken. */
     val sessionFailures = ConcurrentHashMap<String, String>()
@@ -89,14 +93,20 @@ internal class FakeAudiobookshelf(@Volatile var generation: Generation) : Closea
         else -> bearer in liveAccess
     }
 
+    /** The API key is another account than the password sign-in. */
+    private fun userId(bearer: String?) = if (bearer == API_KEY) API_KEY_USER else "user-1"
+
     private fun handle(exchange: HttpExchange) {
         val path = exchange.requestURI.path
         val bearer = exchange.requestHeaders.getFirst("Authorization")?.removePrefix("Bearer ")
         val refresh = exchange.requestHeaders.getFirst("x-refresh-token")
         val body = exchange.requestBody.readBytes().decodeToString()
-        seen += Seen(path, bearer, refresh, body)
+        seen += Seen(path, bearer, refresh, body, exchange.requestMethod)
         if (path == "/api/authorize") beforeAuthorizeAnswer()
+        if (path == "/api/me") beforeMeAnswer()
+        val standIn = if (path == "/api/authorize") onAuthorize?.invoke() else null
         val (status, answer) = when {
+            standIn != null -> standIn
             path == "/login" && "wrong" in body -> 401 to "Unauthorized"
             path == "/login" -> {
                 val asked = exchange.requestHeaders.getFirst("x-return-tokens") == "true"
@@ -110,8 +120,10 @@ internal class FakeAudiobookshelf(@Volatile var generation: Generation) : Closea
             }
             path == "/logout" -> { liveRefresh.remove(refresh); 200 to """{"redirect_url":null}""" }
             !accepts(bearer) -> 401 to "Unauthorized"
-            // Every version answers GET here with 404 once the bearer is good.
-            path == "/api/authorize" -> 404 to "Not Found"
+            // Every version has POST here, and answers GET with 404 once the bearer is good.
+            path == "/api/authorize" && exchange.requestMethod != "POST" -> 404 to "Not Found"
+            path == "/api/authorize" ->
+                200 to """{"user":{"id":"${userId(bearer)}","username":"reader","mediaProgress":[]},"serverSettings":{}}"""
             path == "/api/session/local-all" -> {
                 val items = Regex(""""libraryItemId":"([^"]+)"""").findAll(body).map { it.groupValues[1] }.toList()
                 sessionSyncs += items.distinct()
@@ -119,7 +131,7 @@ internal class FakeAudiobookshelf(@Volatile var generation: Generation) : Closea
                     sessionFailures[it] ?: """{"id":"s","success":true,"progressSynced":true}"""
                 }
             }
-            path == "/api/me" -> 200 to """{"id":"user-1","mediaProgress":[],"bookmarks":[]}"""
+            path == "/api/me" -> 200 to """{"id":"${userId(bearer)}","mediaProgress":[],"bookmarks":[]}"""
             path == "/audio/away" -> { exchange.responseHeaders.add("Location", redirectTo); 302 to "" }
             path == "/audio/moved" -> { exchange.responseHeaders.add("Location", "/audio/track"); 302 to "" }
             else -> 200 to "ok"
@@ -137,6 +149,7 @@ internal class FakeAudiobookshelf(@Volatile var generation: Generation) : Closea
     companion object {
         const val LEGACY_TOKEN = "legacy-token"
         const val API_KEY = "api-key"
+        const val API_KEY_USER = "user-2"
         const val REFUSED = """{"error":"Invalid refresh token"}"""
     }
 }
@@ -181,11 +194,16 @@ internal class MemoryPrefs : SharedPreferences {
     @Volatile var stored: Map<String, Any> = emptyMap()
         private set
     @Volatile var failCommits = false
+    /** Fails one write only. */
+    @Volatile var failNextCommit = false
+    /** Runs with a value read but not handed over yet. */
+    @Volatile var afterRead: (String) -> Unit = {}
 
     fun reopened() = MemoryPrefs().also { it.values.putAll(stored); it.stored = stored }
 
     override fun getAll(): MutableMap<String, *> = HashMap(values)
-    override fun getString(key: String, defValue: String?): String? = values[key] as String? ?: defValue
+    override fun getString(key: String, defValue: String?): String? =
+        (values[key] as String? ?: defValue).also { afterRead(key) }
     override fun getStringSet(key: String, defValues: MutableSet<String>?): MutableSet<String>? = defValues
     override fun getInt(key: String, defValue: Int): Int = values[key] as Int? ?: defValue
     override fun getLong(key: String, defValue: Long): Long = values[key] as Long? ?: defValue
@@ -209,7 +227,10 @@ internal class MemoryPrefs : SharedPreferences {
         override fun apply() { commit() }
         override fun commit(): Boolean {
             changes.forEach { (key, value) -> if (value == null) values.remove(key) else values[key] = value }
-            if (failCommits) return false
+            if (failCommits || failNextCommit) {
+                failNextCommit = false
+                return false
+            }
             stored = HashMap(values)
             return true
         }

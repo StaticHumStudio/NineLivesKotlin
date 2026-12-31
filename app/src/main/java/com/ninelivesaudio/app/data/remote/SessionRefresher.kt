@@ -227,10 +227,11 @@ class SessionRefresher internal constructor(
         val legacyToken = tokens.legacyToken
 
         var answer = ask(scope, refreshToken, pauseFor)
-        if (answer == Answer.Refused && legacyToken == null) {
-            // 3.0 gives this same answer when something inside its refresh
-            // route fails, and nothing is left to sign in with after it. So
-            // a refusal counts once the server has repeated it.
+        if (answer == Answer.Refused) {
+            // The server gives this same answer when something inside its
+            // refresh route fails. Without a legacy token nothing is left to
+            // sign in with after it, and with one the sign-in ends when the
+            // server moves to 3.0. So a refusal counts once it is repeated.
             Thread.sleep(confirmRefusalAfterMs)
             if (auth.currentScope?.token != scope.token) return RenewalOutcome.SUPERSEDED
             answer = ask(scope, refreshToken, pauseFor)

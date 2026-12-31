@@ -48,6 +48,13 @@ internal class StagedLoad {
         true
     }
 
+    /** Replaces [request]'s chapters, once its files' missing lengths are found. */
+    fun replaceChapters(request: Long, found: List<Chapter>): Boolean = synchronized(lock) {
+        if (this.request != request) return false
+        chapters = found
+        true
+    }
+
     /** Replaces the staged book, only while [request] is the staged one. */
     fun update(request: Long, book: AudioBook): Boolean = synchronized(lock) {
         if (this.request != request) return false
@@ -125,8 +132,8 @@ internal enum class LoadedTracks { SUPERSEDED, EMPTY, READY }
  * with no track list whose session open and full item fetch both failed lands
  * here, so it is a failed load instead.
  */
-internal fun loadedTracksOutcome(tracksLoaded: Boolean, stillCurrent: Boolean, mediaItemCount: Int): LoadedTracks = when {
-    !tracksLoaded || !stillCurrent -> LoadedTracks.SUPERSEDED
+internal fun loadedTracksOutcome(stillCurrent: Boolean, mediaItemCount: Int): LoadedTracks = when {
+    !stillCurrent -> LoadedTracks.SUPERSEDED
     mediaItemCount == 0 -> LoadedTracks.EMPTY
     else -> LoadedTracks.READY
 }

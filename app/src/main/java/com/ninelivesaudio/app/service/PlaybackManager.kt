@@ -23,7 +23,6 @@ import androidx.media3.exoplayer.ExoPlayer
 import com.ninelivesaudio.app.entitlement.EffectiveSettingsRepository
 import com.ninelivesaudio.app.entitlement.FreeTier
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
-import androidx.media3.exoplayer.source.MediaSource
 import com.ninelivesaudio.app.data.local.dao.AudioBookDao
 import com.ninelivesaudio.app.data.remote.ApiService
 import com.ninelivesaudio.app.data.repository.AudioBookRepository
@@ -2046,6 +2045,32 @@ class PlaybackManager @Inject constructor(
                 }
             }
 
+            // Find the files and their lengths before anything is saved. A book
+            // whose lengths cannot be worked out is refused here, with the
+            // listener's spot untouched on the phone and the server.
+            val isLocal = remoteAccess.usesLocalTracks()
+            val plannedTracks = if (isLocal) planLocalTracks(effectiveBook) else planStreamTracks(effectiveBook)
+            if (!playbackLoadOwner.isCurrent(loadRequest)) return false
+            val trackLengths = plannedTracks.lengths
+            if (trackLengths == null) {
+                Log.w(TAG, "loadAudioBook: track lengths unknown for '${effectiveBook.title}', not playing it")
+                return failLoad(loadRequest, TRACK_LENGTHS_UNKNOWN_ERROR, reportErrors)
+            }
+            val measuredLength = bookLengthWithTracks(effectiveBook.duration, trackLengths)
+            if (measuredLength != effectiveBook.duration) {
+                effectiveBook = effectiveBook.copy(duration = measuredLength)
+                stagedLoad.update(loadRequest, effectiveBook)
+            }
+            if (trackLengths.recovered) {
+                val moved = stagedLoad.chapters(loadRequest)
+                    ?.let { scannedChaptersWithLengths(effectiveBook, it, trackLengths.endsSeconds) }
+                if (moved != null) {
+                    effectiveBook = effectiveBook.copy(chapters = moved)
+                    stagedLoad.update(loadRequest, effectiveBook)
+                    stagedLoad.replaceChapters(loadRequest, moved)
+                }
+            }
+
             // Claim sync ownership before resolving or saving position. This
             // keeps a concurrent server import from replacing the new
             // playback lifetime during load.
@@ -2140,9 +2165,6 @@ class PlaybackManager @Inject constructor(
 
             val resolvedPosition = startPosition
 
-            // Determine source and load
-            val isLocal = remoteAccess.usesLocalTracks()
-
             // Reuse the persistent ExoPlayer — load new media items into it
             val player = exoPlayer!!
 
@@ -2153,16 +2175,16 @@ class PlaybackManager @Inject constructor(
             val builtMetadata = buildMediaMetadata(effectiveBook)
             val metadata = builtMetadata.metadata
             if (!playbackLoadOwner.isCurrent(loadRequest)) return false
-            val tracksLoaded = if (isLocal) {
-                loadLocalTracks(player, effectiveBook, metadata) {
-                    playbackLoadOwner.isCurrent(loadRequest)
-                }
-            } else {
-                loadStreamTracks(player, effectiveBook, metadata) {
-                    playbackLoadOwner.isCurrent(loadRequest)
-                }
+            val mediaItems = plannedTracks.uris.map { uri ->
+                MediaItem.Builder().setUri(uri).setMediaMetadata(metadata).build()
             }
-            when (loadedTracksOutcome(tracksLoaded, playbackLoadOwner.isCurrent(loadRequest), player.mediaItemCount)) {
+            trackDurations = trackLengths.endsSeconds
+            if (isLocal) {
+                player.setMediaItems(mediaItems)
+            } else {
+                player.setMediaSources(mediaItems.map { playbackMediaSourceFactory.createMediaSource(it) })
+            }
+            when (loadedTracksOutcome(playbackLoadOwner.isCurrent(loadRequest), player.mediaItemCount)) {
                 LoadedTracks.SUPERSEDED -> return false
                 LoadedTracks.EMPTY -> {
                     Log.w(TAG, "loadAudioBook: no media items for '${effectiveBook.title}'")
@@ -2491,148 +2513,79 @@ class PlaybackManager @Inject constructor(
         }
     }
 
-    @OptIn(UnstableApi::class)
-    private suspend fun loadLocalTracks(
-        player: ExoPlayer,
-        book: AudioBook,
-        metadata: MediaMetadata,
-        isCurrent: () -> Boolean,
-    ): Boolean {
+    /** The files a load will play, in order. No [lengths] means the book is refused. */
+    private class PlannedTracks(val uris: List<Uri>, val lengths: TrackLengths?)
+
+    private suspend fun planLocalTracks(book: AudioBook): PlannedTracks {
         // Scanned local-library books store SAF content:// URIs, not filesystem paths.
         // They must be parsed as URIs; File()/Uri.fromFile() would produce invalid file:///content:/... URIs.
-        if (book.isLocal) {
-            if (!isCurrent()) return false
-            loadScannedLocalTracks(player, book, metadata)
-            return true
-        }
+        if (book.isLocal) return planScannedLocalTracks(book)
 
-        val localPath = book.localPath ?: return true
-        val localFile = fileFromLocalPath(localPath)
-
-        val mediaItems = mutableListOf<MediaItem>()
-        val durations = mutableListOf<Double>()
-        var cumulative = 0.0
+        val localFile = book.localPath?.let(::fileFromLocalPath)
 
         // Determine the download directory
         val localDir = localFile?.let { if (it.isDirectory) it else it.parentFile }
 
-        if (book.audioFiles.isNotEmpty()) {
-            // We have audio file metadata — use it for ordered multi-track loading
-            if (book.audioFiles.size == 1 && localFile?.isFile == true) {
-                // Single file pointed to directly
-                mediaItems.add(
-                    MediaItem.Builder()
-                        .setUri(Uri.fromFile(localFile))
-                        .setMediaMetadata(metadata)
-                        .build()
-                )
-            } else {
-                // Same all-or-nothing rule as the scan branch below. The server
-                // does not always populate per-file durations, and a ladder of
-                // zeroes is the dangerous case: non-empty enough to defeat the
-                // missing-durations guard, wrong enough to seek the absolute
-                // position into the last track.
-                val perTrack = mutableListOf<Double>()
-                // Same order and the same resolved names the download engine wrote,
-                // with the raw filename kept as a fallback for older downloads.
-                val orderedFiles = book.audioFiles.sortedBy { it.index }
-                val resolvedNames = resolveDownloadFileNames(orderedFiles)
-                for ((position, af) in orderedFiles.withIndex()) {
-                    // A recorded path counts only when it sits inside the book's
-                    // own folder. Otherwise fall back to the names the engine writes.
-                    val path = af.localPath?.let { p -> localDir?.let { trackFileInside(it, p)?.absolutePath } }
-                        ?: localDir?.let { dir ->
-                            File(dir, resolvedNames[position]).takeIf { f -> f.exists() }?.absolutePath
-                                ?: File(dir, File(af.filename).name).takeIf { f -> f.exists() }?.absolutePath
-                        }
-                        ?: continue
-
-                    mediaItems.add(
-                        MediaItem.Builder()
-                            .setUri(uriFromLocalPath(path))
-                            .setMediaMetadata(metadata)
-                            .build()
-                    )
-                    perTrack.add(af.duration.toDouble(kotlin.time.DurationUnit.SECONDS))
-                }
-
-                if (perTrack.isNotEmpty() && perTrack.all { it > 0.0 }) {
-                    for (seconds in perTrack) {
-                        cumulative += seconds
-                        durations.add(cumulative)
-                    }
-                } else {
-                    Log.w(TAG, "server metadata has ${perTrack.count { it <= 0.0 }} of ${perTrack.size} zero durations; seek will start from the beginning")
-                }
-            }
-        } else if (localDir != null && localDir.isDirectory) {
-            // No audio file metadata — scan the directory for audio files
+        if (book.audioFiles.isEmpty() && localDir?.isDirectory == true) {
+            // No audio file metadata, so scan the directory for audio files and
+            // measure every one, off the main thread.
             val audioExtensions = setOf("mp3", "m4a", "m4b", "opus", "ogg", "flac", "aac", "wma", "wav")
-            val files = localDir.listFiles()
+            val uris = localDir.listFiles()
                 ?.filter { f -> f.isFile && f.extension.lowercase() in audioExtensions }
                 ?.sortedBy { it.name }
+                ?.map { Uri.fromFile(it) }
                 ?: emptyList()
-
-            // Durations MUST be built here, even though ExoPlayer will work them
-            // out for playback. seekToPosition needs them BEFORE prepare to pick
-            // the right track, and leaving trackDurations empty sends it down the
-            // single-track branch, where it seeks an absolute book position into
-            // track 1. On a resumed book that reads past the end of the file and
-            // ExoPlayer fails the whole source with
-            // ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE.
-            //
-            // That bug was invisible for months because downloads never ran in a
-            // release build at all (issue #64), so this branch was unreachable.
-            //
-            // Only this fallback branch needs the retriever. The branch above
-            // already has per-file durations from the server metadata.
-            // Read every duration OFF the main thread before touching the
-            // player. loadAudioBook runs on Main because ExoPlayer requires it,
-            // and forty-odd synchronous MediaMetadataRetriever opens there is an
-            // ANR waiting to happen on a cold cache.
-            val fileDurations = withContext(Dispatchers.IO) {
-                files.map { readDurationSeconds(it) }
-            }
-            if (!isCurrent()) return false
-
-            for (file in files) {
-                mediaItems.add(
-                    MediaItem.Builder()
-                        .setUri(Uri.fromFile(file))
-                        .setMediaMetadata(metadata)
-                        .build()
-                )
-            }
-
-            // All or nothing. A partial ladder is WORSE than none: any file we
-            // could not read contributes zero, which leaves trackDurations
-            // non-empty so the missing-durations guard never fires, while the
-            // cumulative values are wrong enough to seek the absolute position
-            // into the last track and reproduce the exact out-of-range crash
-            // this is here to prevent.
-            if (fileDurations.isNotEmpty() && fileDurations.all { it > 0.0 }) {
-                for (seconds in fileDurations) {
-                    cumulative += seconds
-                    durations.add(cumulative)
-                }
-            } else {
-                Log.w(TAG, "incomplete local durations (${fileDurations.count { it <= 0.0 }} of ${fileDurations.size} unreadable); seek will start from the beginning")
-            }
-        } else if (localFile?.isFile == true) {
-            // localPath is a single file
-            mediaItems.add(
-                MediaItem.Builder()
-                    .setUri(Uri.fromFile(localFile))
-                    .setMediaMetadata(metadata)
-                    .build()
-            )
+            val measured = withContext(Dispatchers.IO) { uris.map { readDurationSeconds(it) } }
+            return PlannedTracks(uris, resolveTrackLengths(measured, book.duration.inSeconds()) { 0.0 })
         }
 
-        if (!isCurrent()) return false
-        trackDurations = durations
-        player.setMediaItems(mediaItems)
-        return true
+        if (book.audioFiles.size <= 1 && localFile?.isFile == true) {
+            // The book is this one file, so the book's length is the file's.
+            val length = book.duration.takeIf { it > Duration.ZERO }
+                ?: book.audioFiles.firstOrNull()?.duration
+                ?: Duration.ZERO
+            return planFiles(book, listOf(Uri.fromFile(localFile)), listOf(length))
+        }
+
+        // We have audio file metadata, so use it for ordered multi-track loading.
+        // Same order and the same resolved names the download engine wrote,
+        // with the raw filename kept as a fallback for older downloads.
+        val uris = mutableListOf<Uri>()
+        val lengths = mutableListOf<Duration>()
+        val orderedFiles = book.audioFiles.sortedBy { it.index }
+        val resolvedNames = resolveDownloadFileNames(orderedFiles)
+        for ((position, af) in orderedFiles.withIndex()) {
+            // A recorded path counts only when it sits inside the book's
+            // own folder. Otherwise fall back to the names the engine writes.
+            val path = af.localPath?.let { p -> localDir?.let { trackFileInside(it, p)?.absolutePath } }
+                ?: localDir?.let { dir ->
+                    File(dir, resolvedNames[position]).takeIf { f -> f.exists() }?.absolutePath
+                        ?: File(dir, File(af.filename).name).takeIf { f -> f.exists() }?.absolutePath
+                }
+                ?: continue
+            uris.add(uriFromLocalPath(path))
+            lengths.add(af.duration)
+        }
+        return planFiles(book, uris, lengths, everyFilePresent = uris.size == orderedFiles.size)
     }
+
+    /**
+     * Files on the phone with the lengths on record. Only a file without one
+     * is opened, off the main thread. Forty-odd opens on it is an ANR.
+     */
+    private suspend fun planFiles(
+        book: AudioBook,
+        uris: List<Uri>,
+        lengths: List<Duration>,
+        everyFilePresent: Boolean = true,
+    ): PlannedTracks = PlannedTracks(
+        uris,
+        resolveTrackLengths(lengths.map { it.inSeconds() }, book.duration.inSeconds(), everyFilePresent) { track ->
+            withContext(Dispatchers.IO) { readDurationSeconds(uris[track]) }
+        },
+    )
+
+    private fun Duration.inSeconds(): Double = toDouble(kotlin.time.DurationUnit.SECONDS)
 
     private fun uriFromLocalPath(path: String): Uri {
         val file = File(path)
@@ -2656,92 +2609,43 @@ class PlaybackManager @Inject constructor(
         }
     }
 
-    @OptIn(UnstableApi::class)
-    private fun loadScannedLocalTracks(player: ExoPlayer, book: AudioBook, metadata: MediaMetadata) {
-        val mediaItems = mutableListOf<MediaItem>()
-        val durations = mutableListOf<Double>()
-        var cumulative = 0.0
-
-        for (af in book.audioFiles.sortedBy { it.index }) {
-            val path = af.localPath ?: continue
-            mediaItems.add(
-                MediaItem.Builder()
-                    .setUri(Uri.parse(path))
-                    .setMediaMetadata(metadata)
-                    .build()
-            )
-            cumulative += af.duration.toDouble(kotlin.time.DurationUnit.SECONDS)
-            durations.add(cumulative)
+    private suspend fun planScannedLocalTracks(book: AudioBook): PlannedTracks {
+        val files = book.audioFiles.sortedBy { it.index }.filter { it.localPath != null }
+        if (files.isEmpty()) {
+            val only = listOfNotNull(book.localPath?.takeIf { it.isNotEmpty() })
+            return planFiles(book, only.map(Uri::parse), only.map { book.duration })
         }
-
-        if (mediaItems.isEmpty()) {
-            val fallback = book.localPath
-            if (!fallback.isNullOrEmpty()) {
-                mediaItems.add(
-                    MediaItem.Builder()
-                        .setUri(Uri.parse(fallback))
-                        .setMediaMetadata(metadata)
-                        .build()
-                )
-            }
-        }
-
-        trackDurations = durations
-        player.setMediaItems(mediaItems)
+        return planFiles(
+            book = book,
+            uris = files.map { Uri.parse(it.localPath) },
+            lengths = files.map { it.duration },
+            everyFilePresent = files.size == book.audioFiles.size,
+        )
     }
 
-    @OptIn(UnstableApi::class)
-    private suspend fun loadStreamTracks(
-        player: ExoPlayer,
-        book: AudioBook,
-        metadata: MediaMetadata,
-        isCurrent: () -> Boolean,
-    ): Boolean {
+    /**
+     * A streamed file with no length has nothing on the phone to read, and
+     * opening it over the network would hold the load up for as long as the
+     * server takes. Only the book's own length can fill the gap.
+     */
+    private suspend fun planStreamTracks(book: AudioBook): PlannedTracks {
         val session = synchronized(sessionLock) { currentSession }
         val serverUrl = settingsManager.currentSettings.serverUrl.trimEnd('/')
-        if (!isCurrent()) return false
-
-        val mediaItems = mutableListOf<MediaItem>()
-        val durations = mutableListOf<Double>()
-        var cumulative = 0.0
 
         if (session != null && session.audioTracks.isNotEmpty()) {
-            for (track in session.audioTracks.sortedBy { it.index }) {
-                val url = if (track.contentUrl.startsWith("http")) track.contentUrl
-                else "$serverUrl${track.contentUrl}"
-
-                mediaItems.add(
-                    MediaItem.Builder()
-                        .setUri(url)
-                        .setMediaMetadata(metadata)
-                        .build()
-                )
-                cumulative += track.duration
-                durations.add(cumulative)
+            val tracks = session.audioTracks.sortedBy { it.index }
+            val uris = tracks.map { track ->
+                Uri.parse(if (track.contentUrl.startsWith("http")) track.contentUrl else "$serverUrl${track.contentUrl}")
             }
-        } else {
-            // Fallback: stream individual audio files
-            for (af in book.audioFiles.sortedBy { it.index }) {
-                val url = "$serverUrl/api/items/${Uri.encode(book.id)}/file/${Uri.encode(af.ino)}"
-                mediaItems.add(
-                    MediaItem.Builder()
-                        .setUri(url)
-                        .setMediaMetadata(metadata)
-                        .build()
-                )
-                cumulative += af.duration.toDouble(kotlin.time.DurationUnit.SECONDS)
-                durations.add(cumulative)
-            }
+            val bookSeconds = session.duration.takeIf { it > 0.0 } ?: book.duration.inSeconds()
+            return PlannedTracks(uris, resolveTrackLengths(tracks.map { it.duration }, bookSeconds) { 0.0 })
         }
-
-        val mediaSources: List<MediaSource> = mediaItems.map { item ->
-            playbackMediaSourceFactory.createMediaSource(item)
+        // Fallback: stream individual audio files
+        val files = book.audioFiles.sortedBy { it.index }
+        val uris = files.map { af ->
+            Uri.parse("$serverUrl/api/items/${Uri.encode(book.id)}/file/${Uri.encode(af.ino)}")
         }
-
-        if (!isCurrent()) return false
-        trackDurations = durations
-        player.setMediaSources(mediaSources)
-        return true
+        return PlannedTracks(uris, resolveTrackLengths(files.map { it.duration.inSeconds() }, book.duration.inSeconds()) { 0.0 })
     }
 
     // ─── Playback Controls ────────────────────────────────────────────────
@@ -3492,24 +3396,17 @@ class PlaybackManager @Inject constructor(
 
     // ─── Position Calculation (multi-track aware) ─────────────────────────
 
-    /**
-     * Best-effort duration of one local audio file, in seconds.
-     *
-     * Returns 0 rather than throwing. A file we cannot read the duration of
-     * contributes nothing to the cumulative ladder, which makes the seek land
-     * early rather than past the end of a file, and landing early is recoverable
-     * while overshooting kills the whole source.
-     */
-    private fun readDurationSeconds(file: File): Double {
+    /** The length of one audio file on the phone, in seconds, or 0 when it cannot be read. Blocking. */
+    private fun readDurationSeconds(uri: Uri): Double {
         val retriever = MediaMetadataRetriever()
         return try {
-            retriever.setDataSource(file.absolutePath)
+            retriever.setDataSource(context, uri)
             retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                 ?.toLongOrNull()
                 ?.let { it / 1000.0 }
                 ?: 0.0
         } catch (e: Exception) {
-            Log.w(TAG, "could not read duration for ${file.name}: ${e.message}")
+            Log.w(TAG, "could not read duration for ${uri.lastPathSegment}: ${e.message}")
             0.0
         } finally {
             runCatching { retriever.release() }
@@ -3568,6 +3465,25 @@ class PlaybackManager @Inject constructor(
         return trackPosition
     }
 
+    /** A single file with no length on record takes the player's once it is known. */
+    private fun fillUnknownLengthFromPlayer() {
+        val player = exoPlayer ?: return
+        val length = lengthFromPlayer(_duration.value, player.mediaItemCount, player.duration) ?: return
+        trackDurations = listOf(length.inSeconds())
+        _duration.value = length
+
+        // A folder book's one chapter was as empty as its length.
+        val book = _currentBook.value ?: return
+        val moved = scannedChaptersWithLengths(book, cachedChapters, trackDurations) ?: return
+        cachedChapters = moved
+        _chapters.value = moved
+        _currentChapter.value = moved.single()
+        _currentChapterIndex.value = 0
+        chapterPlayer?.chapters = moved
+        chapterPlayer?.currentChapter = moved.single()
+        chapterPlayer?.currentChapterIndex = 0
+    }
+
     private fun calculateTotalDuration(book: AudioBook): Duration {
         if (trackDurations.isNotEmpty()) {
             return trackDurations.last().seconds
@@ -3588,6 +3504,10 @@ class PlaybackManager @Inject constructor(
                 attachLoudnessEnhancer()
             }
         }
+
+        // The media session reads the length on this same event, right after
+        // this listener, so the notification and Android Auto get it too.
+        override fun onTimelineChanged(timeline: Timeline, reason: Int) = fillUnknownLengthFromPlayer()
 
         override fun onPlaybackStateChanged(playbackState: Int) {
             val stateName = when (playbackState) {

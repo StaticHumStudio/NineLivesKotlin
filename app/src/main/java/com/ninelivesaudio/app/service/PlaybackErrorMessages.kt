@@ -21,6 +21,8 @@ fun loadFailureMessage(cause: Throwable): String? =
 
 const val SIGNED_OUT_PLAYBACK_ERROR = "Your sign in has expired. Sign in again in Settings."
 const val BOOK_GONE_PLAYBACK_ERROR = "This book is no longer on the server."
+const val TRACK_LENGTHS_UNKNOWN_ERROR =
+    "This book did not play because the length of one or more of its files is unknown. Your saved place is safe."
 const val FOLDER_ACCESS_LOST_ERROR = "Folder access was lost. Reconnect it in Settings."
 
 /**

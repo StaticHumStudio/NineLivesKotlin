@@ -44,6 +44,7 @@ import com.ninelivesaudio.app.service.download.drainRequest
 import com.ninelivesaudio.app.service.download.drainWaitsForUnmetered
 import com.ninelivesaudio.app.service.download.drainWorkPolicy
 import com.ninelivesaudio.app.service.download.liveOverrides
+import com.ninelivesaudio.app.service.download.notificationCancelTarget
 import com.ninelivesaudio.app.service.download.mayDownloadOnDrain
 import com.ninelivesaudio.app.service.download.overrideRestartsDrain
 import com.ninelivesaudio.app.service.download.wifiRuleChangeRestartsDrain
@@ -65,6 +66,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.guava.await
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -205,6 +207,9 @@ class DownloadManager @Inject constructor(
     /** Called by [DownloadQueueWorker] from a finally, on every exit path. See [RunningDrain]. */
     internal fun onDrainStopped(run: DrainRun) {
         runningDrain.stop(run)
+        // A pause that stopped waiting for this drain may have left a
+        // notification about a book that has since finished or failed.
+        if (downloadsPaused) scope.launch { restorePausedNotificationIfNeeded() }
     }
 
     /**
@@ -409,11 +414,24 @@ class DownloadManager @Inject constructor(
      * A pause with nothing left to hold is lifted instead, which frees phones
      * an older version left stuck.
      */
-    suspend fun restorePausedNotificationIfNeeded(): Unit = rowMutex.withLock {
+    suspend fun restorePausedNotificationIfNeeded(): Unit = rowMutex.withLock { refreshPausedNotification() }
+
+    /**
+     * Make the paused notification match the queue: the book Resume would start,
+     * or nothing when there is none. Caller holds [rowMutex].
+     */
+    private suspend fun refreshPausedNotification() {
         liftPauseIfNothingLeft()
-        if (!downloadsPaused) return@withLock
-        val pending = downloadItemDao.getDownloadable().map { it.toDomain() }
-        DownloadNotifications.showPaused(context, selectNextDownload(pending)?.title ?: "")
+        val next = if (downloadsPaused) {
+            selectNextDownload(downloadItemDao.getDownloadable().map { it.toDomain() })
+        } else {
+            null
+        }
+        if (next == null) {
+            DownloadNotifications.clearPaused(context)
+        } else {
+            DownloadNotifications.showPaused(context, next.id, next.title)
+        }
     }
 
     // ─── Progress Events ─────────────────────────────────────────────────────
@@ -932,7 +950,7 @@ class DownloadManager @Inject constructor(
         workManager.cancelUniqueWork(DOWNLOAD_WORK_NAME)
         val current = selectNextDownload(downloadItemDao.getDownloadable().map { it.toDomain() })
         if (current != null) {
-            DownloadNotifications.showPaused(context, current.title)
+            DownloadNotifications.showPaused(context, current.id, current.title)
             // The last book can still finish while its engine stops.
             awaitDrainStopped()
         }
@@ -950,23 +968,43 @@ class DownloadManager @Inject constructor(
 
     /** Cancel a download and clean up; restart the drain if it was the active one. */
     suspend fun cancelDownload(downloadId: String): Unit = finishInOwnerScope(scope) {
-        // Held from the read to the last deleted file. Resume, promotion and
-        // every drain start wait here, so nothing can bring this book's row
-        // back or start a drain while its files are being judged.
+        rowMutex.withLock { cancelHoldingRowLock(downloadId) }
+    }
+
+    /**
+     * A notification's Cancel, for the book [downloadId] it was showing. When
+     * that book has nothing to cancel, or an older version posted the
+     * notification without an id, nothing is removed and the paused
+     * notification is only brought up to date.
+     */
+    suspend fun cancelFromNotification(downloadId: String?): Unit = finishInOwnerScope(scope) {
         rowMutex.withLock {
-            val wasDownloading = cancelRowHoldingRowLock(downloadId)
-            // Still under the lock, or a download queued right here would have
-            // its new drain cancelled.
-            if (downloadItemDao.getDownloadable().isEmpty()) {
-                // Nothing left to download: stop the drain and clear the notification
-                // so it doesn't linger after cancelling the last item.
-                workManager.cancelUniqueWork(DOWNLOAD_WORK_NAME)
-                DownloadNotifications.clearAll(context)
-                liftPauseIfNothingLeft()
-            } else if (wasDownloading) {
-                // More queued: the engine was stopped above, so continue with the rest.
-                enqueueDrainHoldingRowLock(replace = true)
-            }
+            val rows = downloadItemDao.getAll().map { it.toDomain() }
+            val target = notificationCancelTarget(downloadId, rows)
+            if (target == null) refreshPausedNotification() else cancelHoldingRowLock(target.id)
+        }
+    }
+
+    /** [cancelDownload] for a caller that already holds [rowMutex]. */
+    private suspend fun cancelHoldingRowLock(downloadId: String) {
+        // The caller holds the lock from the read to the last deleted file.
+        // Resume, promotion and every drain start wait on it, so nothing can
+        // bring this book's row back or start a drain while its files are
+        // being judged.
+        val wasDownloading = cancelRowHoldingRowLock(downloadId)
+        // Still under the lock, or a download queued right here would have
+        // its new drain cancelled.
+        if (downloadItemDao.getDownloadable().isEmpty()) {
+            // Nothing left to download: stop the drain and clear the notification
+            // so it doesn't linger after cancelling the last item.
+            workManager.cancelUniqueWork(DOWNLOAD_WORK_NAME)
+            DownloadNotifications.clearAll(context)
+            liftPauseIfNothingLeft()
+        } else {
+            // The paused notification may be naming the book that just went.
+            if (downloadsPaused) refreshPausedNotification()
+            // More queued: the engine was stopped above, so continue with the rest.
+            if (wasDownloading) enqueueDrainHoldingRowLock(replace = true)
         }
     }
 

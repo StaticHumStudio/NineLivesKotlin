@@ -28,9 +28,9 @@ import org.junit.Test
 
 /**
  * A server that refuses one book's listening because the user lost access to
- * it (Audiobookshelf 3.0) must not cost the user that listening, hold up other
- * books, or be asked again on every check. A book that is really gone keeps
- * its old handling.
+ * it (Audiobookshelf 3.0), or because its session id is another user's, must
+ * not cost the user that listening, hold up other books, or be asked again on
+ * every check. A book that is really gone keeps its old handling.
  */
 class RefusedDeliveryTest {
 
@@ -63,6 +63,7 @@ class RefusedDeliveryTest {
                         sessions.removeIf { it.id == new.id }
                         sessions += new
                     }
+                    "deleteById" -> sessions.removeIf { it.id == args[0] }
                     "deleteForItemForUser" -> sessions.removeIf { it.itemId == args[0] && it.userId == args[1] }
                     else -> Unit
                 }
@@ -211,6 +212,116 @@ class RefusedDeliveryTest {
         // The listening landed. Only the finished spot is still to go.
         assertEquals(1 to 0, phone.unsent("book"))
         assertEquals(0, server.finishedRequests())
+    }
+
+    private val notOurs = """{"id":"s","success":false,"statusCode":403,"error":"Unauthorized"}"""
+
+    /** What the server counts per session: a later delivery of an id replaces the earlier one. */
+    private fun FakeAudiobookshelf.listened(refusing: Set<String>) = requests("/api/session/local-all")
+        .flatMap { Regex(""""id":"([^"]+)","libraryItemId".*?"timeListening":([0-9.]+)""").findAll(it.body) }
+        .associate { it.groupValues[1] to it.groupValues[2].toDouble() } - refusing
+
+    @Test
+    fun `listening under another user's session id goes once under a new id`() = onPhone { server, phone ->
+        phone.listenedTo("book")
+        server.onSession = { id -> notOurs.takeIf { id == "session-book" } }
+
+        assertTrue(phone.flush())
+
+        assertEquals(0 to 0, phone.unsent("book"))
+        val renamed = phone.sessions.single()
+        assertEquals(mapOf(renamed.id to 60.0), server.listened(refusing = setOf("session-book")))
+
+        // Listening that carries on from there stays in the new session.
+        phone.sessions[0] = renamed.copy(timeListening = 75.0)
+        assertTrue(phone.flush())
+        assertEquals(mapOf(renamed.id to 75.0), server.listened(refusing = setOf("session-book")))
+    }
+
+    @Test
+    fun `only the unsent part of a partly sent session moves to the new id`() = onPhone { server, phone ->
+        phone.listenedTo("book")
+        phone.sessions[0] = phone.sessions[0].copy(syncedTimeListening = 45.0)
+        server.onSession = { id -> notOurs.takeIf { id == "session-book" } }
+
+        assertTrue(phone.flush())
+
+        assertEquals(listOf(15.0), server.listened(refusing = setOf("session-book")).values.toList())
+        assertEquals(75.0, phone.sessions.single().startTime, 0.0)
+    }
+
+    @Test
+    fun `a new id that never got its answer is the one sent next time`() = onPhone { server, phone ->
+        phone.listenedTo("book")
+        server.onSession = { id -> if (id == "session-book") notOurs else "no answer" }
+        assertFalse(phone.flush())
+
+        assertEquals(1 to 1, phone.unsent("book"))
+        val renamed = phone.sessions.single().id
+        assertFalse(renamed == "session-book")
+
+        server.onSession = null
+        assertTrue(phone.flush())
+        assertEquals(mapOf(renamed to 60.0), server.listened(refusing = setOf("session-book")))
+        assertEquals(0 to 0, phone.unsent("book"))
+    }
+
+    @Test
+    fun `a queued spot whose own id is another user's keeps the same new id every time`() = onPhone { server, phone ->
+        phone.listenedTo("book")
+        phone.sessions.clear()
+        val ids = mutableListOf<String>()
+        server.onSession = { id -> ids += id; if (id == ids[0]) notOurs else "no answer" }
+        repeat(2) { assertFalse(phone.flush()) }
+        assertEquals(listOf(ids[0], ids[1], ids[0], ids[1]), ids)
+        assertFalse(ids[0] == ids[1])
+        assertEquals(1, phone.unsent("book").first)
+    }
+
+    @Test
+    fun `a refusal in words not known here keeps everything as it was`() = onPhone { server, phone ->
+        phone.listenedTo("book")
+        val before = phone.sessions.toList()
+        server.sessionFailures["book"] = notOurs.replace("Unauthorized", "Not today")
+
+        assertFalse(phone.flush())
+
+        assertEquals(before, phone.sessions.toList())
+        assertEquals(1 to 1, phone.unsent("book"))
+        assertEquals(1, server.sessionSyncs.size)
+    }
+
+    /**
+     * The server takes the older of two sessions and refuses the newer one's
+     * id. It dates the progress it creates by now, so the newer spot loses to
+     * the phone's own older one when it goes again.
+     */
+    @Test
+    fun `a newer spot does not lose to our own older session`() {
+        val created = 1_794_694_000_000L
+        fun held(at: Double, lastUpdate: Long) =
+            200 to """{"libraryItemId":"book","currentTime":$at,"isFinished":false,"startedAt":$created,"lastUpdate":$lastUpdate}"""
+        listOf(
+            held(40.0, created) to 1,
+            // Another device moved it since, or put it somewhere else.
+            held(40.0, created + 5_000) to 0,
+            held(700.0, created) to 0,
+        ).forEach { (answer, writes) ->
+            onPhone { server, phone ->
+                phone.listenedTo("book")
+                val newer = phone.sessions.single()
+                phone.sessions += newer.copy(id = "older", currentTime = 40.0, updatedAt = newer.updatedAt - 3_600_000)
+                server.onSession = { id -> if (id == newer.id) notOurs else keptOwn }
+                server.onProgress = { method, _ -> if (method == "PATCH") 200 to "" else answer }
+
+                assertTrue(phone.flush())
+
+                val sent = server.requests("/api/me/progress/book").filter { it.method == "PATCH" }
+                assertEquals(writes, sent.size)
+                assertTrue(sent.all { "\"currentTime\":90.0" in it.body && "\"isFinished\":false" in it.body })
+                assertEquals(0 to 0, phone.unsent("book"))
+            }
+        }
     }
 
     @Test

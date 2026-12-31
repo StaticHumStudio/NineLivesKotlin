@@ -43,7 +43,8 @@ enum class CredentialLoginResult { SUCCESS, REJECTED, UNREACHABLE }
  * an answer may move the phone's spot.
  */
 sealed interface ServerProgressRead {
-    data class Found(val progress: UserProgress) : ServerProgressRead
+    /** [untouched]: nothing has changed this progress since the server created it. */
+    data class Found(val progress: UserProgress, val untouched: Boolean = false) : ServerProgressRead
 
     /** HTTP 404. */
     data object Missing : ServerProgressRead
@@ -70,6 +71,8 @@ internal suspend fun readServerProgress(
                 isFinished = body.isFinished,
                 lastUpdate = if (body.lastUpdate > 0) body.lastUpdate else null,
             ),
+            // The server stamps both within the same moment when it creates it.
+            untouched = body.startedAt > 0 && kotlin.math.abs(body.lastUpdate - body.startedAt) < 1_000,
         )
     }
 } catch (cancellation: CancellationException) {
@@ -92,10 +95,16 @@ sealed interface LocalSessionSync {
 
     /**
      * The server has the book and will not take listening for it from this
-     * user, who lost access to it (or the session is another user's). Access
-     * can come back, so the listening is kept.
+     * user, who lost access to it. Access can come back, so the listening is
+     * kept. A refusal for a reason not known here counts as this one.
      */
     data object Refused : LocalSessionSync
+
+    /**
+     * The sessions at [indexes], in the order sent, exist on the server under
+     * another user. That never changes, so under these ids they never land.
+     */
+    data class OwnedByAnother(val indexes: Set<Int>) : LocalSessionSync
 
     /** No answer, or one that cannot be read. Try again later. */
     data object Unavailable : LocalSessionSync
@@ -107,14 +116,21 @@ sealed interface LocalSessionSync {
  * status code when the book or its library is gone, and a delivery carries
  * one book, so all sessions failing that way means the book is gone. A failure
  * with a status code (403) is about the user, and says nothing of the kind.
+ * Its text is all that tells lost access from another user's session id.
  */
 internal fun localSessionSyncOutcome(sent: Int, results: List<LocalSessionResult>?): LocalSessionSync = when {
     results == null || results.size != sent || sent == 0 -> LocalSessionSync.Unavailable
     results.all { it.success } -> LocalSessionSync.Delivered(results.map { it.progressSynced })
+    results.all { it.success || it.isOwnedByAnother } ->
+        LocalSessionSync.OwnedByAnother(results.indices.filterNot { results[it].success }.toSet())
     results.any { !it.success && it.statusCode != null && it.statusCode != 404 } -> LocalSessionSync.Refused
     results.none { it.success } -> LocalSessionSync.ItemGone
     else -> LocalSessionSync.Unavailable
 }
+
+/** Audiobookshelf's exact answer for a session id that belongs to another user. */
+private val LocalSessionResult.isOwnedByAnother: Boolean
+    get() = !success && statusCode == 403 && error == "Unauthorized"
 
 /**
  * Classifies a non-2xx login HTTP status. 4xx is the server rejecting the

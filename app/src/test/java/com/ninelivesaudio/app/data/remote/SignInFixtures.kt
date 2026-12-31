@@ -63,6 +63,8 @@ internal class FakeAudiobookshelf(@Volatile var generation: Generation) : Closea
 
     /** Answers for the offline session sync, by book. A book not listed is taken. */
     val sessionFailures = ConcurrentHashMap<String, String>()
+    /** Answers for single sessions by id, before [sessionFailures]. Null from it means answer normally. */
+    @Volatile var onSession: ((id: String) -> String?)? = null
     /** The books each offline session sync carried, in order. */
     val sessionSyncs = CopyOnWriteArrayList<String>()
     /** Stands in for reads (GET) and writes (PATCH) of one book's progress when set. */
@@ -127,10 +129,11 @@ internal class FakeAudiobookshelf(@Volatile var generation: Generation) : Closea
             path == "/api/authorize" ->
                 200 to """{"user":{"id":"${userId(bearer)}","username":"reader","mediaProgress":[]},"serverSettings":{}}"""
             path == "/api/session/local-all" -> {
-                val items = Regex(""""libraryItemId":"([^"]+)"""").findAll(body).map { it.groupValues[1] }.toList()
+                val sent = Regex(""""id":"([^"]+)","libraryItemId":"([^"]+)"""").findAll(body).map { it.groupValues[1] to it.groupValues[2] }.toList()
+                val items = sent.map { it.second }
                 sessionSyncs += items.distinct()
-                200 to items.joinToString(",", """{"results":[""", "]}") {
-                    sessionFailures[it] ?: """{"id":"s","success":true,"progressSynced":true}"""
+                200 to sent.joinToString(",", """{"results":[""", "]}") { (id, item) ->
+                    onSession?.invoke(id) ?: sessionFailures[item] ?: """{"id":"s","success":true,"progressSynced":true}"""
                 }
             }
             path.startsWith("/api/me/progress/") && onProgress != null ->

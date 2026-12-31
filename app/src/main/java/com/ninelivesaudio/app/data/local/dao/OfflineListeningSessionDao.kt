@@ -45,6 +45,9 @@ interface OfflineListeningSessionDao {
     @Query("DELETE FROM OfflineListeningSessions WHERE ItemId = :itemId AND UserId = :userId")
     suspend fun deleteForItemForUser(itemId: String, userId: String)
 
+    @Query("DELETE FROM OfflineListeningSessions WHERE Id = :id")
+    suspend fun deleteById(id: String)
+
     /** Sessions saved before the user was known go to [userId]. */
     @Query("UPDATE OfflineListeningSessions SET UserId = :userId WHERE UserId = ''")
     suspend fun claimUnscoped(userId: String)

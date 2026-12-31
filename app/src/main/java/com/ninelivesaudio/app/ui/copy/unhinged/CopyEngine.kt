@@ -55,24 +55,6 @@ object CopyEngine {
     }
 
     /**
-     * Get search hint text based on copy mode
-     */
-    @Composable
-    fun getSearchHint(
-        normalHint: String,
-        ritualHint: String,
-        unhingedHint: String
-    ): String {
-        val copyMode = LocalUnhingedSettings.current.copyMode
-
-        return when (copyMode) {
-            CopyMode.Normal -> normalHint
-            CopyMode.Ritual -> ritualHint
-            CopyMode.Unhinged -> unhingedHint
-        }
-    }
-
-    /**
      * Check if destructive action (no flavor allowed)
      *
      * Destructive actions are identified by keywords in their labels.

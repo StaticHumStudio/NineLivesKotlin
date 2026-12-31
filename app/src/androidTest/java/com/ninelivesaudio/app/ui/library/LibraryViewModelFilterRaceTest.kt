@@ -91,6 +91,36 @@ class LibraryViewModelFilterRaceTest {
         }
     }
 
+    /**
+     * A second ViewModel is the next launch. This covers the screen's own
+     * callbacks and starting state, which the unit tests cannot build.
+     */
+    @Test
+    fun aNewLibraryOpensOnTheSavedChoicesAndResetIsSavedToo() = runBlocking {
+        withFixture { fixture ->
+            fixture.awaitInitialShelf()
+            fixture.viewModel.onSortModeChanged(SortMode.RECENTLY_ADDED)
+            fixture.viewModel.onViewModeChanged(ViewMode.SERIES)
+            fixture.viewModel.onHideFinishedChanged(true)
+            fixture.awaitSaved("RECENTLY_ADDED", "SERIES", hideFinished = true)
+
+            val reopened = fixture.openedAgain()
+            assertChoices(reopened.viewModel, SortMode.RECENTLY_ADDED, ViewMode.SERIES, hideFinished = true)
+
+            reopened.viewModel.resetFilters()
+            reopened.awaitSaved("RECENTLY_PLAYED", "ALL", hideFinished = false)
+
+            assertChoices(reopened.openedAgain().viewModel, SortMode.RECENTLY_PLAYED, ViewMode.ALL, hideFinished = false)
+        }
+    }
+
+    private fun assertChoices(viewModel: LibraryViewModel, sort: SortMode, view: ViewMode, hideFinished: Boolean) {
+        val state = viewModel.uiState.value
+        assertEquals(sort, state.sortMode)
+        assertEquals(view, state.viewMode)
+        assertEquals(hideFinished, state.hideFinished)
+    }
+
     private suspend fun withFixture(block: suspend (LibraryViewModelFixture) -> Unit) {
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as NineLivesApp
         val originalSettings = app.settingsManager.currentSettings
@@ -115,7 +145,7 @@ class LibraryViewModelFilterRaceTest {
     }
 }
 
-private class LibraryViewModelFixture(app: NineLivesApp, database: AppDatabase) {
+private class LibraryViewModelFixture(private val app: NineLivesApp, private val database: AppDatabase) {
     val dao = DelayedLibraryFilterDao()
     private val audioBookRepository = AudioBookRepository(
         context = app,
@@ -146,6 +176,16 @@ private class LibraryViewModelFixture(app: NineLivesApp, database: AppDatabase) 
 
     suspend fun awaitInitialShelf() {
         awaitState { it.selectedLibrary?.id == FixtureLibraries.alpha.id && it.filteredBooks.isNotEmpty() }
+    }
+
+    fun openedAgain() = LibraryViewModelFixture(app, database)
+
+    suspend fun awaitSaved(sort: String, view: String, hideFinished: Boolean) {
+        withTimeout(5_000) {
+            app.settingsManager.settings.first {
+                it.librarySortMode == sort && it.libraryViewMode == view && it.libraryHideFinished == hideFinished
+            }
+        }
     }
 
     suspend fun awaitState(predicate: (LibraryViewModel.UiState) -> Boolean): LibraryViewModel.UiState =

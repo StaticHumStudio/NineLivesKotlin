@@ -1,7 +1,7 @@
 package com.ninelivesaudio.app.data.remote
 
 import com.ninelivesaudio.app.domain.model.AppSettings
-import com.ninelivesaudio.app.service.keepingLatestPlaybackSpeed
+import com.ninelivesaudio.app.service.keepingLatestListenerChoices
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -236,12 +236,12 @@ class TokenValidationTest {
 
     /**
      * A failed login rolls settings back to the copy taken before the attempt.
-     * A speed the listener picked while the attempt was in flight is saved in
-     * the background, so the rollback must carry it forward and roll back
-     * everything else exactly.
+     * A speed or a Library sort the listener picked while the attempt was in
+     * flight is saved in the background, so the rollback must carry it forward
+     * and roll back everything else exactly.
      */
     @Test
-    fun `login rollback keeps a speed picked during the attempt and restores everything else`() {
+    fun `login rollback keeps choices made during the attempt and restores everything else`() {
         val beforeAttempt = AppSettings(
             serverUrl = "https://original.example",
             username = "original-user",
@@ -252,11 +252,22 @@ class TokenValidationTest {
             username = "new-user",
             useApiToken = true,
             playbackSpeed = 1.75,
+            librarySortMode = "RECENTLY_ADDED",
+            libraryViewMode = "SERIES",
+            libraryHideFinished = true,
         )
 
-        val restored = keepingLatestPlaybackSpeed(beforeAttempt, duringAttempt)
+        val restored = keepingLatestListenerChoices(beforeAttempt, duringAttempt)
 
-        assertEquals(beforeAttempt.copy(playbackSpeed = 1.75), restored)
+        assertEquals(
+            beforeAttempt.copy(
+                playbackSpeed = 1.75,
+                librarySortMode = "RECENTLY_ADDED",
+                libraryViewMode = "SERIES",
+                libraryHideFinished = true,
+            ),
+            restored,
+        )
     }
 
 }

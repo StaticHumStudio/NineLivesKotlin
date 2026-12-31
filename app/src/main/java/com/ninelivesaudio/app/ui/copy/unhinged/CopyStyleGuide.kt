@@ -148,10 +148,6 @@ object CopyStyleGuide {
         const val NO_RESULTS = "No results found"
         const val NO_RESULTS_RITUAL = "Nothing surfaced."
         const val NO_RESULTS_UNHINGED = "The archive looked. It found nothing. That doesn't mean nothing's there."
-
-        const val SEARCH_HINT_NORMAL = "Search books..."
-        const val SEARCH_HINT_RITUAL = "Search the archive..."
-        const val SEARCH_HINT_UNHINGED = "Type slowly. The shelves are listening through the keys."
     }
 
     // ═══════════════════════════════════════════════════════════════

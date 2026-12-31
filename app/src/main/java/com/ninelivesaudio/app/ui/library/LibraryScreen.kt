@@ -398,7 +398,7 @@ private fun RelicSearchBar(
         modifier = modifier
             .fillMaxWidth()
             .height(48.dp)
-            // The hint inside the box changes with the copy mode, so give
+            // The hint inside the box is gone once there is text, so give
             // TalkBack one steady name for the field.
             .semantics { contentDescription = SEARCH_FIELD_LABEL }
             .shadow(
@@ -422,11 +422,7 @@ private fun RelicSearchBar(
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                 placeholder = {
                     Text(
-                        CopyEngine.getSearchHint(
-                            normalHint = "Search titles, authors, or series",
-                            ritualHint = "Seek titles, authors, or bloodlines",
-                            unhingedHint = "Whisper a title and see what answers back",
-                        ),
+                        CopyStyleGuide.Search.SEARCH,
                         color = if (isFocused) NineLivesTheme.colors.archiveTextSecondary else NineLivesTheme.colors.archiveTextMuted,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,

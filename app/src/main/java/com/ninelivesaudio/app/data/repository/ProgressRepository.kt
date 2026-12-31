@@ -899,8 +899,11 @@ class ProgressRepository @Inject constructor(
                 ?: LocalSessionSync.Unavailable
 
         var outcome = send(plan.sessions)
-        val notOurs = (outcome as? LocalSessionSync.OwnedByAnother)?.indexes.orEmpty()
-            .map { plan.sessions[it].id }.toSet()
+        val firstRefusal = outcome as? LocalSessionSync.OwnedByAnother
+        val notOurs = firstRefusal?.indexes.orEmpty().map { plan.sessions[it].id }.toSet()
+        // Sessions of ours the server moved its progress to while it refused
+        // another one's id. Not kept: after a restart the server's spot stands.
+        val landedFirst = firstRefusal?.tookProgress.orEmpty().map { plan.sessions[it] }
         if (notOurs.isNotEmpty()) {
             Log.w(TAG, "Sending ${notOurs.size} sessions of $itemId under new ids: theirs belong to another user")
             // On disk before anything goes out under the new ids, so a killed
@@ -951,13 +954,13 @@ class ProgressRepository @Inject constructor(
                 // the server took is marked finished outright, as live
                 // playback does. One it refused may be this same spot from an
                 // earlier try whose mark failed, so the server is asked. It is
-                // also asked when an older session of ours may have landed
-                // first and be all that the refused spot lost to.
+                // also asked when an older session of ours landed first in this
+                // delivery, and may be all that the refused spot lost to.
                 val carrierIndex = plan.carrierIndex
                 if (latest != null && carrierIndex != null) {
                     val carrier = plan.sessions[carrierIndex]
                     val finished = latest.isFinished == 1
-                    val older = stored.filter { it.id != carrier.id && it.updatedAt < carrier.updatedAt }
+                    val older = landedFirst.filter { it.id != carrier.id && it.updatedAt < carrier.updatedAt }
                     val landed = outcome.progressSynced.getOrNull(carrierIndex) == true
                     var mustMark = landed && finished
                     if (!landed && (finished || older.isNotEmpty())) {
@@ -1583,9 +1586,10 @@ internal fun serverLacksOurFinishedMark(server: UserProgress, sentPositionSecond
 
 /**
  * Whether all the server has is progress it created from one of [older], the
- * phone's own earlier sessions. That happens when a newer session was refused
- * for its id in the same delivery: the older one landed, was dated by when it
- * arrived, and the newer spot sent again lost to it.
+ * phone's own earlier sessions whose spot it took in this delivery, while it
+ * refused a newer one for its id. The older one was dated by when it arrived,
+ * so the newer spot sent again lost to it. The same position alone proves
+ * nothing: another device may have stopped there too.
  */
 internal fun serverHasOnlyOurOlderSpot(
     server: ServerProgressRead.Found,

@@ -306,12 +306,29 @@ class RefusedDeliveryTest {
     /** A newer session refused for its id while [Phone]'s older one lands. Answers the newer one as listened to. */
     private fun Phone.newerRefusedOlderLands(server: FakeAudiobookshelf, afterRead: String = keptOwn): OfflineListeningSessionEntity {
         listenedTo("book")
-        val newer = sessions.single()
-        sessions += newer.copy(id = "older", currentTime = 40.0, updatedAt = newer.updatedAt - 3_600_000)
+        val newer = olderSessionToo()
         server.onSession = { id ->
             val read = server.requests("/api/me/progress/book").isNotEmpty()
-            if (id == newer.id) notOurs else if (read) afterRead else keptOwn
+            when {
+                id == newer.id -> notOurs
+                read -> afterRead
+                // The server creates its progress from the older one, once.
+                id == "older" && server.sessionSyncs.size == 1 -> tookSpot
+                else -> keptOwn
+            }
         }
+        return newer
+    }
+
+    private val tookSpot = """{"id":"s","success":true,"progressSynced":true}"""
+
+    /** Adds a session heard at 40 s an hour before the one there is, which is returned. */
+    private fun Phone.olderSessionToo(alreadySent: Boolean = false): OfflineListeningSessionEntity {
+        val newer = sessions.single()
+        sessions += newer.copy(
+            id = "older", currentTime = 40.0, updatedAt = newer.updatedAt - 3_600_000,
+            syncedTimeListening = if (alreadySent) newer.timeListening else 0.0,
+        )
         return newer
     }
 
@@ -357,6 +374,58 @@ class RefusedDeliveryTest {
                 }
             }
         }
+    }
+
+    @Test
+    fun `a finish does not lose to our own older session`() = onPhone { server, phone ->
+        val newer = phone.newerRefusedOlderLands(server)
+        phone.finished("book")
+        phone.olderSessionToo()
+        assertEquals(newer.id, phone.sessions.first().id)
+        server.onProgress = { method, _ -> if (method == "PATCH") 200 to "" else created(40.0) }
+        assertTrue(phone.flush())
+        assertEquals(1, server.finishedRequests())
+        assertEquals(0 to 0, phone.unsent("book"))
+    }
+
+    /** Two devices can stop at the same place. Only an older session this delivery saw land is ours. */
+    @Test
+    fun `another device's new progress where an older session of ours stopped stands`() {
+        for (finished in listOf(false, true)) for (idRefused in listOf(false, true)) for (alreadySent in listOf(false, true)) {
+            onPhone { server, phone ->
+                val case = "finished $finished, id refused $idRefused, older already sent $alreadySent"
+                if (finished) phone.finished("book") else phone.listenedTo("book")
+                val newer = phone.olderSessionToo(alreadySent)
+                server.onSession = { id -> if (idRefused && id == newer.id) notOurs else keptOwn }
+                server.onProgress = { method, _ -> if (method == "PATCH") 200 to "" else created(40.0) }
+
+                assertTrue(case, phone.flush())
+
+                assertEquals(case, if (idRefused) 2 else 1, server.sessionSyncs.size)
+                assertEquals(case, 0, server.progressWrites())
+                assertEquals(case, 0 to 0, phone.unsent("book"))
+            }
+        }
+    }
+
+    @Test
+    fun `an app that never saw the older session land leaves the server's spot, and the time still counts once`() = onPhone { server, phone ->
+        phone.listenedTo("book")
+        val newer = phone.olderSessionToo()
+        server.onSession = { id -> if (id == newer.id) notOurs else if (server.sessionSyncs.size == 1) tookSpot else "no answer" }
+        server.onProgress = { _, _ -> created(40.0) }
+        assertFalse(phone.flush())
+        assertEquals(1 to 2, phone.unsent("book"))
+
+        server.onSession = { keptOwn }
+        assertTrue(phone.flush())
+        assertEquals(3, server.sessionSyncs.size)
+        assertEquals(0, server.progressWrites())
+        assertEquals(0 to 0, phone.unsent("book"))
+        assertEquals(
+            mapOf(newer.underNewId("user-1").id to 60.0, "older" to 60.0),
+            server.listened(refusing = setOf(newer.id)),
+        )
     }
 
     @Test

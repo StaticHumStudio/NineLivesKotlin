@@ -103,8 +103,10 @@ sealed interface LocalSessionSync {
     /**
      * The sessions at [indexes], in the order sent, exist on the server under
      * another user. That never changes, so under these ids they never land.
+     * The others landed, and [tookProgress] are those the server also moved
+     * the book's progress to.
      */
-    data class OwnedByAnother(val indexes: Set<Int>) : LocalSessionSync
+    data class OwnedByAnother(val indexes: Set<Int>, val tookProgress: Set<Int>) : LocalSessionSync
 
     /** No answer, or one that cannot be read. Try again later. */
     data object Unavailable : LocalSessionSync
@@ -122,7 +124,10 @@ internal fun localSessionSyncOutcome(sent: Int, results: List<LocalSessionResult
     results == null || results.size != sent || sent == 0 -> LocalSessionSync.Unavailable
     results.all { it.success } -> LocalSessionSync.Delivered(results.map { it.progressSynced })
     results.all { it.success || it.isOwnedByAnother } ->
-        LocalSessionSync.OwnedByAnother(results.indices.filterNot { results[it].success }.toSet())
+        LocalSessionSync.OwnedByAnother(
+            indexes = results.indices.filterNot { results[it].success }.toSet(),
+            tookProgress = results.indices.filter { results[it].success && results[it].progressSynced }.toSet(),
+        )
     results.any { !it.success && it.statusCode != null && it.statusCode != 404 } -> LocalSessionSync.Refused
     results.none { it.success } -> LocalSessionSync.ItemGone
     else -> LocalSessionSync.Unavailable

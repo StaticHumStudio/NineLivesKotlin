@@ -41,8 +41,9 @@ class ChapterAwareForwardingPlayer(
     var parkedAtEnd: Boolean = false
 
     /**
-     * Delegates a track-indexed seek on a parked book without chapters back
-     * to PlaybackManager, which turns the track position into a book position.
+     * Delegates a track-indexed seek on a parked or just finished book without
+     * chapters back to PlaybackManager, which turns the track position into a
+     * book position.
      */
     var indexedSeekHandler: ((Int, Long) -> Unit)? = null
 
@@ -155,7 +156,12 @@ class ChapterAwareForwardingPlayer(
             val handler = seekHandler
             // Parked, the player sits on its first item, so this position is
             // also the book's.
-            if (parkedAtEnd && handler != null) handler(positionMs) else super.seekTo(positionMs)
+            when {
+                parkedAtEnd && handler != null -> handler(positionMs)
+                // Finished, the player sits on its last item, so go by track.
+                justFinished() -> seekTo(super.getCurrentMediaItemIndex(), positionMs)
+                else -> super.seekTo(positionMs)
+            }
             return
         }
 
@@ -182,12 +188,16 @@ class ChapterAwareForwardingPlayer(
         } else {
             // No chapters: pass through to the real player with the track
             // index intact. Parked, it goes through the book's seek, which
-            // keeps a seek to the end from finishing the book again.
+            // keeps a seek to the end from finishing the book again. Just
+            // finished, the book's seek claims it from the sync first.
             val handler = indexedSeekHandler
-            if (parkedAtEnd && handler != null) handler(mediaItemIndex, positionMs)
+            if ((parkedAtEnd || justFinished()) && handler != null) handler(mediaItemIndex, positionMs)
             else super.seekTo(mediaItemIndex, positionMs)
         }
     }
+
+    /** Whether the book played to its end and still sits there. */
+    private fun justFinished(): Boolean = super.getPlaybackState() == Player.STATE_ENDED
 
     override fun seekBack() {
         seekBackHandler?.invoke() ?: super.seekBack()
@@ -213,7 +223,8 @@ class ChapterAwareForwardingPlayer(
         if (ch != null) previousChapterHandler?.let { it(); return }
         val handler = seekHandler
         if (ch == null || handler == null) {
-            super.seekToPrevious()
+            // The player's own previous, from a finished file's end, is its start.
+            if (ch == null && justFinished()) seekTo(super.getCurrentMediaItemIndex(), 0L) else super.seekToPrevious()
             return
         }
         val chapterStartMs = chapterStartMs(ch.start)

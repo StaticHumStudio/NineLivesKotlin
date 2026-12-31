@@ -69,6 +69,20 @@ class ChapterAwareForwardingPlayerSeekTest {
         assertEquals(listOf(2 to 90_000L), seeks)
     }
 
+    // Straight to the player, the book would play without being claimed from the sync.
+    @Test
+    fun `controller seeks on a finished book without chapters go through the book's seek`() {
+        val player = ChapterAwareForwardingPlayer(
+            singleTrackPlayer(durationMs = 3_600_000L, positionMs = 3_600_000L, state = Player.STATE_ENDED, index = 2),
+        )
+        val seeks = mutableListOf<Pair<Int, Long>>()
+        player.indexedSeekHandler = { index, ms -> seeks += index to ms }
+        player.seekTo(90_000L)
+        player.seekTo(1, 60_000L)
+        player.seekToPrevious()
+        assertEquals(listOf(2 to 90_000L, 1 to 60_000L, 2 to 0L), seeks)
+    }
+
     // Next used to seek to the chapter's end, which in the last chapter is the
     // end of the book and marked it finished.
     @Test
@@ -132,7 +146,12 @@ class ChapterAwareForwardingPlayerSeekTest {
         nextChapterHandler = { calls += "chapter" }
     }
 
-    private fun singleTrackPlayer(durationMs: Long, positionMs: Long): Player = Proxy.newProxyInstance(
+    private fun singleTrackPlayer(
+        durationMs: Long,
+        positionMs: Long,
+        state: Int = Player.STATE_READY,
+        index: Int = 0,
+    ): Player = Proxy.newProxyInstance(
         Player::class.java.classLoader,
         arrayOf(Player::class.java),
     ) { _, method, _ ->
@@ -140,6 +159,8 @@ class ChapterAwareForwardingPlayerSeekTest {
             "getDuration", "getContentDuration" -> durationMs
             "getCurrentPosition", "getContentPosition" -> positionMs
             "getMediaItemCount" -> 1
+            "getPlaybackState" -> state
+            "getCurrentMediaItemIndex" -> index
             else -> when (method.returnType) {
                 java.lang.Boolean.TYPE -> false
                 java.lang.Integer.TYPE -> 0

@@ -3161,25 +3161,54 @@ class PlaybackManager @Inject constructor(
         val player = exoPlayer
         val bookId = _currentBook.value?.id
         if (player?.playbackState == Player.STATE_ENDED && bookId != null) {
-            scope.launch {
-                pendingTerminalOwner.runAfterPending(
-                    bookId = bookId,
-                    isCurrent = {
-                        _currentBook.value?.id == bookId &&
-                            exoPlayer === player &&
-                            player.playbackState == Player.STATE_ENDED
-                    },
-                ) {
-                    seekToPosition(position)
-                    _position.value = position
-                    updateCurrentChapter(position)
-                }
+            seekFromEnd(player, bookId) {
+                seekToPosition(position)
+                _position.value = position
+                updateCurrentChapter(position)
             }
             return
         }
         seekToPosition(position)
         _position.value = position
         updateCurrentChapter(position)
+    }
+
+    // Counts seeks on a finished book, so only the newest one lands.
+    private var endedSeekRequest = 0L
+
+    /**
+     * Runs [seek] on a book that just finished, once the book is claimed for
+     * playback again ([runEndedSeek]). It never asks the server for a spot:
+     * the listener just picked one.
+     */
+    private fun seekFromEnd(player: ExoPlayer, bookId: String, seek: () -> Unit) {
+        val request = ++endedSeekRequest
+        val generation = playbackGeneration
+        // Safe off the main thread, unlike the player's own state.
+        val stillThisBook = {
+            _currentBook.value?.id == bookId &&
+                stagedLoad.book.value == null &&
+                playbackGeneration == generation
+        }
+        scope.launch {
+            runEndedSeek(
+                pending = pendingTerminalOwner,
+                bookId = bookId,
+                isCurrent = {
+                    stillThisBook() &&
+                        request == endedSeekRequest &&
+                        exoPlayer === player &&
+                        player.playbackState == Player.STATE_ENDED
+                },
+                claimOwnership = { syncManager.setActivePlaybackItem(bookId, stillThisBook) },
+                seek = {
+                    // Finishing let go of the app's controller. The retry
+                    // reconnects it the same way.
+                    startPlaybackService()
+                    seek()
+                },
+            )
+        }
     }
 
     fun skipForward(seconds: Int = 30) {
@@ -3472,25 +3501,16 @@ class PlaybackManager @Inject constructor(
         if (wasEnded) {
             val bookId = _currentBook.value?.id ?: return
             val player = exoPlayer ?: return
-            scope.launch {
-                pendingTerminalOwner.runAfterPending(
-                    bookId = bookId,
-                    isCurrent = {
-                        _currentBook.value?.id == bookId &&
-                            exoPlayer === player &&
-                            player.playbackState == Player.STATE_ENDED
-                    },
-                ) {
-                    seekToPosition(chapterStart)
-                    _position.value = chapterStart
-                    updateCurrentChapter(chapterStart)
-                    _currentChapter.value = chapter
-                    _currentChapterIndex.value = chapterIndex
-                    chapterPlayer?.currentChapter = chapter
-                    chapterPlayer?.currentChapterIndex = chapterIndex
-                    player.prepare()
-                    player.playWhenReady = true
-                }
+            seekFromEnd(player, bookId) {
+                seekToPosition(chapterStart)
+                _position.value = chapterStart
+                updateCurrentChapter(chapterStart)
+                _currentChapter.value = chapter
+                _currentChapterIndex.value = chapterIndex
+                chapterPlayer?.currentChapter = chapter
+                chapterPlayer?.currentChapterIndex = chapterIndex
+                player.prepare()
+                player.playWhenReady = true
             }
             return
         }

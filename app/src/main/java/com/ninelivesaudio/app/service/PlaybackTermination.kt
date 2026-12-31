@@ -140,6 +140,27 @@ internal suspend fun runTerminalRetry(
 }
 
 /**
+ * A seek back into a book that just finished. Finishing handed the book back
+ * to the progress import, so the seek waits for the finish to be saved, then
+ * claims the book again, and only then moves and plays it. Unclaimed, a
+ * background sync could write over the new spot. [isCurrent] is asked again
+ * after the claim, so a stop, a load or a newer seek meanwhile wins. The
+ * claim is not undone here: a stop hands the book back itself, a load claims
+ * its own book, and a newer seek needs the claim.
+ */
+internal suspend fun runEndedSeek(
+    pending: PendingTerminalOwner,
+    bookId: String,
+    isCurrent: () -> Boolean,
+    claimOwnership: suspend () -> Boolean,
+    seek: () -> Unit,
+) {
+    pending.runAfterPending(bookId, isCurrent) {
+        if (claimOwnership() && isCurrent()) seek()
+    }
+}
+
+/**
  * Whether the loaded book's spot is new: the book played since a load or a
  * server spot placed it, or the user seeked (#118). Only then does a stop,
  * a playback error or a completion save it, queue it and send it. A stream

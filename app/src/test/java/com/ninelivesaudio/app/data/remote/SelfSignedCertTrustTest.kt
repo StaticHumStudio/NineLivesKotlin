@@ -1,5 +1,11 @@
 package com.ninelivesaudio.app.data.remote
 
+import android.content.ContextWrapper
+import com.ninelivesaudio.app.data.remote.SelfSignedCertTrustManager.configureSelfSignedCerts
+import com.ninelivesaudio.app.service.SettingsManager
+import kotlinx.coroutines.runBlocking
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -8,11 +14,14 @@ import org.junit.Assert.fail
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.lang.reflect.Proxy
+import java.net.URI
 import java.security.cert.CertificateException
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import javax.net.ssl.HostnameVerifier
+import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSession
+import javax.net.ssl.X509ExtendedTrustManager
 import javax.net.ssl.X509TrustManager
 
 /**
@@ -152,6 +161,70 @@ class SelfSignedCertTrustTest {
         }
     }
 
+    // ─── Through the real client and the real store ───────────────────────
+
+    private val disk = MemoryPrefs()
+    private val settings = SettingsManager(ContextWrapper(null)) { disk }
+
+    /** The client the app builds, with [serverUrl] signed in and the toggle on. */
+    private fun clientFor(serverUrl: String): OkHttpClient = runBlocking {
+        settings.updateSettings { it.copy(serverUrl = serverUrl, allowSelfSignedCertificates = true) }
+        OkHttpClient.Builder().configureSelfSignedCerts(settings).build()
+    }
+
+    /** Both checks of one handshake, with the host OkHttp hands to the socket and the verifier. */
+    private fun OkHttpClient.accepts(url: String, leaf: X509Certificate): Boolean {
+        val host = url.toHttpUrl().host
+        val engine = SSLContext.getDefault().createSSLEngine(host, 443)
+        return try {
+            (x509TrustManager as X509ExtendedTrustManager).checkServerTrusted(arrayOf(leaf), "RSA", engine)
+            hostnameVerifier.verify(host, session(leaf))
+        } catch (_: CertificateException) {
+            false
+        }
+    }
+
+    private fun assertTrustedOnFirstUse(serverUrl: String, other: String) {
+        val client = clientFor(serverUrl)
+        assertFalse("a wrong host", client.accepts(other, certA))
+        assertTrue("first contact", client.accepts(serverUrl, certA))
+        assertTrue("the same certificate after a restart", clientFor(serverUrl).accepts(serverUrl, certA))
+        assertFalse("a changed certificate", clientFor(serverUrl).accepts(serverUrl, certB))
+        assertFalse("a wrong host, once enrolled", client.accepts(other, certA))
+    }
+
+    @Test
+    fun `an IPv6 server is trusted on first use`() {
+        assertTrustedOnFirstUse("https://[::1]:13378", other = "https://[::2]:13378")
+    }
+
+    @Test
+    fun `a host name with an underscore is trusted on first use`() {
+        assertTrustedOnFirstUse("https://my_server:13378", other = "https://my-server:13378")
+    }
+
+    @Test
+    fun `every spelling of one IPv6 address shares one fingerprint`() {
+        assertTrue(clientFor("https://[fd00::ab:1]").accepts("https://[fd00::ab:1]", certA))
+        for (spelling in listOf("https://[FD00::AB:1]:8443", "https://[fd00:0:0:0:0:0:ab:1]", "https://[fd00:0000::00ab:0001]/abs")) {
+            assertTrue(spelling, clientFor(spelling).accepts(spelling, certA))
+            assertFalse("$spelling, changed certificate", clientFor(spelling).accepts(spelling, certB))
+        }
+    }
+
+    @Test
+    fun `fingerprints saved by older versions still match`() {
+        for (url in listOf(
+            "https://192.168.1.20:13378", "https://ABS.Local:13378", "https://abs.example.com/audiobookshelf",
+            "https://abs.example.com.", "https://nas", "https://xn--bcher-kva.example",
+        )) {
+            // The key as versions up to 2.2.3 built it.
+            settings.saveTrustedCertificateFingerprint(URI(url).host.lowercase(), FINGERPRINT_A)
+            assertTrue(url, clientFor(url).accepts(url, certA))
+            assertFalse("$url, changed certificate", clientFor(url).accepts(url, certB))
+        }
+    }
+
     // ─── Fixtures ─────────────────────────────────────────────────────────
 
     // ─── Pref on, but another host: the platform decides ──────────────────
@@ -204,6 +277,10 @@ class SelfSignedCertTrustTest {
     private fun parse(pem: String): X509Certificate =
         CertificateFactory.getInstance("X.509")
             .generateCertificate(ByteArrayInputStream(pem.toByteArray())) as X509Certificate
+
+    private companion object {
+        const val FINGERPRINT_A = "81:E0:46:EA:3F:2C:10:79:5A:F4:70:5A:C9:52:43:B5:3B:4C:7A:39:18:76:6D:0E:BF:A9:86:19:5E:46:BD:DA"
+    }
 
     // Two throwaway self-signed certs for abs.local, valid for a century.
     private val certA = parse(

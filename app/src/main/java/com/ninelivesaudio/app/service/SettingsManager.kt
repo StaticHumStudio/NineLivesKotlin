@@ -297,9 +297,10 @@ class SettingsManager internal constructor(
         } catch (e: Exception) {
             Log.e(TAG, "loadSettings: Auth token unreadable, treating as absent", e)
             _hasAuthToken.value = false
-        } finally {
-            _isLoaded.value = true
         }
+        // Not reached when the caller was cancelled: hasAuthToken was never
+        // published then, so the next load has to finish the job.
+        _isLoaded.value = true
         return outcome.settings
     }
 

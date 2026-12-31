@@ -1,5 +1,6 @@
 package com.ninelivesaudio.app.ui.settings
 
+import com.ninelivesaudio.app.data.remote.serverHost
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -45,12 +46,19 @@ class ConnectFieldTrimTest {
 
     @Test
     fun `the fingerprint host ignores spaces around the typed URL`() {
-        assertEquals("abs.example.com", extractServerHost("  https://ABS.example.com:13378 "))
+        assertEquals("abs.example.com", serverHost("  https://ABS.example.com:13378 "))
+    }
+
+    @Test
+    fun `an address typed without https has a fingerprint host`() {
+        assertEquals("abs.local", serverHost("abs.local:13378"))
+        assertEquals("::1", serverHost("[0:0::1]:13378"))
+        assertEquals("my_server", serverHost("My_Server"))
     }
 
     @Test
     fun `a blank or broken URL has no fingerprint host`() {
-        assertNull(extractServerHost("   "))
-        assertNull(extractServerHost("https://bad host"))
+        assertNull(serverHost("   "))
+        assertNull(serverHost("https://bad host"))
     }
 }

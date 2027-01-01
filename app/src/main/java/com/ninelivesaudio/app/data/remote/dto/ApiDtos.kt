@@ -244,7 +244,7 @@ data class LocalSessionResult(
     val id: String = "",
     val success: Boolean = false,
     val progressSynced: Boolean = false,
-    /** 403 when the user may not have the session's book. Missing when the book is gone. */
+    /** 403 when the user may not have the book, or the session is another user's. Missing when the book is gone. */
     val statusCode: Int? = null,
     val error: String? = null,
 )

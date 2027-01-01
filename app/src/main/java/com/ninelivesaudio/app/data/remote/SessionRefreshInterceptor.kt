@@ -80,13 +80,14 @@ internal class SessionRefreshInterceptor(
 
     /**
      * Waiting for a renewal can outlive the sign-in. One account's progress
-     * must not then be sent with the next account's bearer.
+     * must not then be sent with the next account's bearer. A caller that
+     * named its sign-in keeps that one.
      */
     private fun Request.onlyFor(scope: AuthInterceptor.Scope, withLegacyToken: Boolean = false): Request =
         newBuilder()
             .tag(
                 AuthInterceptor.OnlyForSession::class.java,
-                AuthInterceptor.OnlyForSession(scope.token, withLegacyToken),
+                AuthInterceptor.OnlyForSession(tag(AuthInterceptor.OnlyForSession::class.java)?.token ?: scope.token, withLegacyToken),
             )
             .build()
 

@@ -92,10 +92,17 @@ sealed interface LocalSessionSync {
 
     /**
      * The server has the book and will not take listening for it from this
-     * user, who lost access to it (or the session is another user's). Access
-     * can come back, so the listening is kept.
+     * user, who lost access to it. Access can come back, so the listening is
+     * kept. A refusal for a reason not known here counts as this one.
      */
     data object Refused : LocalSessionSync
+
+    /**
+     * The sessions at [indexes], in the order sent, exist on the server under
+     * another user. That never changes, so under these ids they never land.
+     * The others landed.
+     */
+    data class OwnedByAnother(val indexes: Set<Int>) : LocalSessionSync
 
     /** No answer, or one that cannot be read. Try again later. */
     data object Unavailable : LocalSessionSync
@@ -107,14 +114,21 @@ sealed interface LocalSessionSync {
  * status code when the book or its library is gone, and a delivery carries
  * one book, so all sessions failing that way means the book is gone. A failure
  * with a status code (403) is about the user, and says nothing of the kind.
+ * Its text is all that tells lost access from another user's session id.
  */
 internal fun localSessionSyncOutcome(sent: Int, results: List<LocalSessionResult>?): LocalSessionSync = when {
     results == null || results.size != sent || sent == 0 -> LocalSessionSync.Unavailable
     results.all { it.success } -> LocalSessionSync.Delivered(results.map { it.progressSynced })
+    results.all { it.success || it.isOwnedByAnother } ->
+        LocalSessionSync.OwnedByAnother(results.indices.filterNot { results[it].success }.toSet())
     results.any { !it.success && it.statusCode != null && it.statusCode != 404 } -> LocalSessionSync.Refused
     results.none { it.success } -> LocalSessionSync.ItemGone
     else -> LocalSessionSync.Unavailable
 }
+
+/** Audiobookshelf's exact answer for a session id that belongs to another user. */
+private val LocalSessionResult.isOwnedByAnother: Boolean
+    get() = !success && statusCode == 403 && error == "Unauthorized"
 
 /**
  * Classifies a non-2xx login HTTP status. 4xx is the server rejecting the
@@ -1059,6 +1073,7 @@ class ApiService @Inject constructor(
         currentTime: Double,
         isFinished: Boolean = false,
         duration: Double = 0.0,
+        onlyFor: AuthInterceptor.OnlyForSession? = null,
     ): Boolean = withContext(Dispatchers.IO) {
         try {
             val safeTime = currentTime.coerceAtLeast(0.0)
@@ -1073,7 +1088,8 @@ class ApiService @Inject constructor(
                     currentTime = safeTime,
                     isFinished = isFinished,
                     progress = progress,
-                )
+                ),
+                onlyFor,
             )
             response.isSuccessful
         } catch (e: Exception) {
@@ -1103,11 +1119,30 @@ class ApiService @Inject constructor(
      * Read one book's progress, telling "no progress" apart from "could not
      * ask". Unlike [getUserProgress], which returns null for both.
      */
-    suspend fun readUserProgress(itemId: String): ServerProgressRead = withContext(Dispatchers.IO) {
+    suspend fun readUserProgress(
+        itemId: String,
+        onlyFor: AuthInterceptor.OnlyForSession? = null,
+    ): ServerProgressRead = withContext(Dispatchers.IO) {
         readServerProgress(
-            fetch = { api.getUserProgress(itemId) },
+            fetch = { api.getUserProgress(itemId, onlyFor) },
             normalizeProgress = ::normalizeProgress,
         )
+    }
+
+    /**
+     * Ties a request to [userId]'s sign-in, or null when that is not who is
+     * signed in. The token is read before the user id, which a sign-in clears
+     * as it stores its own token, so the two always belong together.
+     */
+    internal suspend fun signInOf(userId: String): AuthInterceptor.OnlyForSession? {
+        val token = try {
+            settingsManager.getAuthToken()
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (_: Exception) {
+            null
+        }
+        return token?.takeIf { settingsManager.getAuthUserId()?.trim() == userId }?.let { AuthInterceptor.OnlyForSession(it) }
     }
 
     /**
@@ -1126,7 +1161,10 @@ class ApiService @Inject constructor(
         }
     }
 
-    suspend fun syncLocalSessions(sessions: List<ApiLocalSession>): LocalSessionSync = withContext(Dispatchers.IO) {
+    suspend fun syncLocalSessions(
+        sessions: List<ApiLocalSession>,
+        onlyFor: AuthInterceptor.OnlyForSession? = null,
+    ): LocalSessionSync = withContext(Dispatchers.IO) {
         try {
             val response = api.syncLocalSessions(
                 LocalSessionsRequest(
@@ -1135,7 +1173,8 @@ class ApiService @Inject constructor(
                         clientName = "NineLivesAudio",
                         deviceId = settingsManager.getDeviceId(),
                     ),
-                )
+                ),
+                onlyFor,
             )
             if (!response.isSuccessful) {
                 LocalSessionSync.Unavailable

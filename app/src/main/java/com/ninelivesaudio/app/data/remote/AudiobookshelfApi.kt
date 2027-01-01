@@ -35,7 +35,10 @@ interface AudiobookshelfApi {
 
     /** Get progress for a specific item. */
     @GET("api/me/progress/{itemId}")
-    suspend fun getUserProgress(@Path("itemId") itemId: String): Response<ApiUserProgress>
+    suspend fun getUserProgress(
+        @Path("itemId") itemId: String,
+        @Tag onlyFor: AuthInterceptor.OnlyForSession? = null,
+    ): Response<ApiUserProgress>
 
     /** Get paginated listening sessions for the authenticated user. */
     @GET("api/me/listening-sessions")
@@ -49,6 +52,7 @@ interface AudiobookshelfApi {
     suspend fun updateProgress(
         @Path("itemId") itemId: String,
         @Body request: UpdateProgressRequest,
+        @Tag onlyFor: AuthInterceptor.OnlyForSession? = null,
     ): Response<Unit>
 
     // ─── Libraries ───────────────────────────────────────────────────────
@@ -127,7 +131,10 @@ interface AudiobookshelfApi {
      * move progress that was updated more recently than a session's updatedAt.
      */
     @POST("api/session/local-all")
-    suspend fun syncLocalSessions(@Body request: LocalSessionsRequest): Response<LocalSessionsResponse>
+    suspend fun syncLocalSessions(
+        @Body request: LocalSessionsRequest,
+        @Tag onlyFor: AuthInterceptor.OnlyForSession? = null,
+    ): Response<LocalSessionsResponse>
 
     /** Close a playback session. */
     @POST("api/session/{sessionId}/close")

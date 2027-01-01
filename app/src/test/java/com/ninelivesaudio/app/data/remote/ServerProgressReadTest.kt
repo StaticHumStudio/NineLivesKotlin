@@ -88,6 +88,21 @@ class ServerProgressReadTest {
     }
 
     @Test
+    fun `another user's session is told apart from lost access by the server's exact words`() {
+        val notOurs = result(false, error = "Unauthorized").copy(statusCode = 403)
+        val noAccess = result(false, error = "User does not have access to this library item").copy(statusCode = 403)
+        assertEquals(LocalSessionSync.OwnedByAnother(setOf(0)), localSessionSyncOutcome(1, listOf(notOurs)))
+        assertEquals(
+            LocalSessionSync.OwnedByAnother(setOf(1)),
+            localSessionSyncOutcome(3, listOf(result(true), notOurs, result(true))),
+        )
+        listOf(noAccess, notOurs.copy(error = "Forbidden"), notOurs.copy(error = null), notOurs.copy(statusCode = 401)).forEach {
+            assertEquals(LocalSessionSync.Refused, localSessionSyncOutcome(1, listOf(it)))
+            assertEquals(LocalSessionSync.Refused, localSessionSyncOutcome(2, listOf(notOurs, it)))
+        }
+    }
+
+    @Test
     fun `an answer that does not account for every session is no answer`() {
         assertEquals(LocalSessionSync.Unavailable, localSessionSyncOutcome(2, listOf(result(true))))
         assertEquals(LocalSessionSync.Unavailable, localSessionSyncOutcome(1, null))

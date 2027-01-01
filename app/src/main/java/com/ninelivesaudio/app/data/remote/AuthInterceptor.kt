@@ -40,7 +40,7 @@ class AuthInterceptor @Inject constructor() : Interceptor {
      * [withLegacyToken] sends it with [SessionTokens.legacyToken], for when
      * the access token has run out and cannot be renewed right now.
      */
-    internal class OnlyForSession(val token: String, val withLegacyToken: Boolean = false)
+    class OnlyForSession(val token: String, val withLegacyToken: Boolean = false)
 
     // Guards every change to the two fields below, so a renewal can never
     // write over a sign-out or another sign-in.

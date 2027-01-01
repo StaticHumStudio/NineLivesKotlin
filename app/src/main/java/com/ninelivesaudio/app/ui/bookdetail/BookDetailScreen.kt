@@ -868,7 +868,7 @@ private fun DownloadButton(
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = "Paused \u2014 Tap to Retry",
+                    text = "Paused. Tap to Resume",
                     fontWeight = FontWeight.SemiBold,
                     fontSize = 16.sp,
                 )

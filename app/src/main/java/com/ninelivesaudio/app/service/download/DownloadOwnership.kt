@@ -402,18 +402,27 @@ internal suspend fun removeDownloadedBookFiles(
  * the files go. The rules live in [decideCancelCleanup] and keep the files on
  * any doubt, including when another book or download points at the same
  * folder, or the engine is really writing there (whatever its row now says).
+ *
+ * Whatever is kept, this book's own half downloaded tracks go (see
+ * [removeOwnPartials]). With [partialsOnly] nothing else is even considered.
  */
 internal suspend fun removeCancelledPartialFiles(
     reads: FolderReads,
     ownership: DownloadOwnership,
     audioBookId: String,
     startedWriting: Boolean,
+    partialsOnly: Boolean = false,
 ): CancelCleanupDecision? {
     val claim = ownership.engineClaim
-    // The engine still on this book means its stop never confirmed.
+    // The engine still on this book means its stop never confirmed. It drops
+    // its own partial track once it sees the row is gone.
     if (claim?.audioBookId == audioBookId) return CancelCleanupDecision.Keep(CancelKeepReason.SHARED)
     val book = reads.book(audioBookId) ?: return null
     val location = reads.plannedLocation(book, startedWriting)
+    if (partialsOnly) {
+        removeOwnPartials(location, audioBookId)
+        return null
+    }
     val otherBookPaths = reads.localPathsExcept(audioBookId)
     // Every download row still around, mapped to the folder it would write to.
     val rows = reads.downloadRows()
@@ -423,6 +432,9 @@ internal suspend fun removeCancelledPartialFiles(
     val bookIsDownloaded = book.isDownloaded || !book.localPath.isNullOrEmpty()
 
     val decision = decideCancelCleanup(location, bookIsDownloaded, otherBookPaths, otherFolders)
-    if (decision is CancelCleanupDecision.Delete) applyCancelCleanup(decision)
+    when (decision) {
+        is CancelCleanupDecision.Delete -> applyCancelCleanup(decision)
+        is CancelCleanupDecision.Keep -> removeOwnPartials(location, audioBookId)
+    }
     return decision
 }

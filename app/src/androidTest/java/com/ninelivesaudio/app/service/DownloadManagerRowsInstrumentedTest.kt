@@ -98,7 +98,7 @@ class DownloadManagerRowsInstrumentedTest {
             context = context,
             downloadItemDao = rows,
             audioBookDao = books,
-            engine = DownloadEngine(context, rows, books, api, settings, ownership, database),
+            engine = DownloadEngine(context, rows, books, api, settings, ownership, database, client),
             ownership = ownership,
             slotStore = DownloadSlotStore(rows, books, database.playbackProgressDao(), entitlements, cache),
             settingsManager = settings,

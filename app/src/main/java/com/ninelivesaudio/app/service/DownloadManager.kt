@@ -22,6 +22,7 @@ import com.ninelivesaudio.app.service.download.RunningDrain
 import com.ninelivesaudio.app.service.download.restartQueueOnceReady
 import com.ninelivesaudio.app.service.download.restartQueueWhenServerIsReady
 import com.ninelivesaudio.app.service.download.serverReadyForQueue
+import com.ninelivesaudio.app.service.download.sweepLeftoverPartials
 import com.ninelivesaudio.app.service.download.DownloadEngine
 import com.ninelivesaudio.app.service.download.DownloadOwnership
 import com.ninelivesaudio.app.service.download.FolderReads
@@ -218,16 +219,31 @@ class DownloadManager @Inject constructor(
      *
      * Start it only once settings are loaded and stranded claims are cleaned up.
      */
-    suspend fun restartQueueOnAppOpen() = restartQueueWhenServerIsReady(
-        appInForeground = connectivityMonitor.isAppInForeground,
-        serverReachable = connectivityMonitor.isServerReachable,
-        login = combine(
-            settingsManager.hasAuthToken,
-            settingsManager.storageUnavailable,
-            settingsManager.authTokenVersion,
-        ) { _, _, version -> version.takeIf { signedIn() } },
-        restart = ::onAppOpened,
-    )
+    suspend fun restartQueueOnAppOpen() {
+        removeLeftoverPartials()
+        restartQueueWhenServerIsReady(
+            appInForeground = connectivityMonitor.isAppInForeground,
+            serverReachable = connectivityMonitor.isServerReachable,
+            login = combine(
+                settingsManager.hasAuthToken,
+                settingsManager.storageUnavailable,
+                settingsManager.authTokenVersion,
+            ) { _, _, version -> version.takeIf { signedIn() } },
+            restart = ::onAppOpened,
+        )
+    }
+
+    /** Once per launch, with the download folder known. Best effort. See [sweepLeftoverPartials]. */
+    private suspend fun removeLeftoverPartials() = withContext(Dispatchers.IO) {
+        try {
+            val removed = sweepLeftoverPartials(folderReads, ownership, engine.downloadRoots())
+            if (removed > 0) android.util.Log.d("DownloadManager", "removed $removed leftover partial files")
+        } catch (cancellation: kotlinx.coroutines.CancellationException) {
+            throw cancellation
+        } catch (e: Exception) {
+            android.util.Log.w("DownloadManager", "leftover partials skipped: ${e.message}")
+        }
+    }
 
     private fun signedIn(): Boolean =
         settingsManager.hasAuthToken.value && !settingsManager.storageUnavailable.value
@@ -1023,8 +1039,15 @@ class DownloadManager @Inject constructor(
             val entity = downloadItemDao.getById(downloadId)
             downloadItemDao.deleteById(downloadId)
             dropMeteredOverride(downloadId)
-            if (entity != null && cancelMayTouchFiles(entity.status, stop.wasDownloading, stop.stopConfirmed)) {
-                removeCancelledPartialFiles(entity.audioBookId, startedWriting = entity.downloadedBytes > 0)
+            if (entity != null) {
+                removeCancelledPartialFiles(
+                    entity.audioBookId,
+                    startedWriting = entity.downloadedBytes > 0,
+                    // A book resumed but still waiting its turn has a half
+                    // downloaded track too, and with its row gone nothing
+                    // will continue it.
+                    partialsOnly = !cancelMayTouchFiles(entity.status, stop.wasDownloading, stop.stopConfirmed),
+                )
             }
             stop.wasDownloading
         }
@@ -1039,9 +1062,15 @@ class DownloadManager @Inject constructor(
      * gone. See [removeCancelledPartialFiles]. Best effort: a failure here
      * never fails the cancel.
      */
-    private suspend fun removeCancelledPartialFiles(audioBookId: String, startedWriting: Boolean) {
+    private suspend fun removeCancelledPartialFiles(
+        audioBookId: String,
+        startedWriting: Boolean,
+        partialsOnly: Boolean,
+    ) {
         try {
-            when (val decision = removeCancelledPartialFiles(folderReads, ownership, audioBookId, startedWriting)) {
+            val decision =
+                removeCancelledPartialFiles(folderReads, ownership, audioBookId, startedWriting, partialsOnly)
+            when (decision) {
                 null -> Unit
                 is CancelCleanupDecision.Keep ->
                     android.util.Log.d("DownloadManager", "cancel cleanup kept files: ${decision.reason}")

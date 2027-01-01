@@ -19,12 +19,14 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.io.IOException
+import java.nio.file.Files
 import kotlin.random.Random
 
 /** A stopped track continues only when the server confirms it is the same file, and starts over otherwise. */
@@ -48,6 +50,10 @@ class PartialTrackTest {
         var ignoresIfRange = false
         var cutAfter: Int? = null
         var status: Int? = null
+        /** The most bytes one 206 carries. Also answers 206 when no range was asked for. */
+        var cap: Int? = null
+        /** Bytes a 206 body has beyond (or short of) its Content-Range, with no Content-Length. */
+        var bodyOff = 0
         val requests = mutableListOf<Request>()
 
         val client = OkHttpClient.Builder().addInterceptor { chain -> answer(chain.request()) }.build()
@@ -59,15 +65,18 @@ class PartialTrackTest {
             val from = request.header("Range")?.removePrefix("bytes=")?.removeSuffix("-")?.toInt()
                 ?.takeUnless { ignoresRange || (!ignoresIfRange && request.header("If-Range") != etag) }
             status?.let { return response.code(it).body(body(ByteArray(0))).build() }
-            if (from == null) return response.code(200).body(body(file)).build()
-            if (from >= file.size) {
+            if (from == null && cap == null) return response.code(200).body(body(file)).build()
+            val first = from ?: 0
+            if (first >= file.size) {
                 return response.code(416).header("Content-Range", "bytes */${file.size}").body(body(ByteArray(0))).build()
             }
-            return response.code(206).header("Content-Range", "bytes $from-${file.size - 1}/${file.size}")
-                .body(body(file.copyOfRange(from, file.size))).build()
+            val end = minOf(file.size, first + (cap ?: file.size))
+            val sent = file.copyOfRange(first, end).let { it.copyOf(it.size + bodyOff) }
+            return response.code(206).header("Content-Range", "bytes $first-${end - 1}/${file.size}")
+                .body(body(sent, announced = bodyOff == 0)).build()
         }
 
-        private fun body(bytes: ByteArray) = object : ResponseBody() {
+        private fun body(bytes: ByteArray, announced: Boolean = true) = object : ResponseBody() {
             var left = cutAfter ?: Int.MAX_VALUE
             val source = object : ForwardingSource(Buffer().write(bytes)) {
                 override fun read(sink: Buffer, byteCount: Long): Long {
@@ -75,7 +84,7 @@ class PartialTrackTest {
                     return super.read(sink, minOf(byteCount, left.toLong())).also { if (it > 0) left -= it.toInt() }
                 }
             }.buffer()
-            override fun contentLength() = bytes.size.toLong()
+            override fun contentLength() = if (announced) bytes.size.toLong() else -1L
             override fun contentType(): MediaType? = null
             override fun source(): BufferedSource = source
         }
@@ -142,7 +151,7 @@ class PartialTrackTest {
     @Test
     fun `an answer that is not exactly the rest of the same file is refused`() {
         val resume = ResumePoint(100, "\"a\"", 1_000)
-        fun answer(code: Int = 206, etag: String? = "\"a\"", range: String? = "bytes 100-999/1000", encoding: String? = null) =
+        fun answer(code: Int = 206, etag: String? = "\"a\"", range: String? = "bytes 100-999/1000", encoding: String? = null, length: Long = -1) =
             Response.Builder().request(Request.Builder().url("http://abs.test/").build())
                 .protocol(Protocol.HTTP_1_1).message("").code(code)
                 .apply { etag?.let { header("ETag", it) } }
@@ -150,7 +159,7 @@ class PartialTrackTest {
                 .apply { encoding?.let { header("Content-Encoding", it) } }
                 .build()
                 .let { it.newBuilder().body(object : ResponseBody() {
-                    override fun contentLength() = -1L
+                    override fun contentLength() = length
                     override fun contentType(): MediaType? = null
                     override fun source(): BufferedSource = Buffer()
                 }).build() }
@@ -164,6 +173,9 @@ class PartialTrackTest {
         assertFalse(continuesFrom(answer(range = "bytes 100-1000/1001"), resume))
         assertFalse(continuesFrom(answer(range = "bytes 100-999/*"), resume))
         assertFalse(continuesFrom(answer(encoding = "gzip"), resume))
+        assertTrue(continuesFrom(answer(length = 900), resume))
+        assertFalse(continuesFrom(answer(length = 899), resume))
+        assertFalse(continuesFrom(answer(length = 901), resume))
     }
 
     @Test
@@ -248,6 +260,84 @@ class PartialTrackTest {
         server.status = null
         assertTrue(fetch())
         assertFinishedAs(old)
+    }
+
+    @Test
+    fun `a server that caps each answer never gets a short file accepted`() {
+        stopAfter(100_000)
+        server.cap = 90_000
+        var kept = part.length()
+        var result = runCatching { fetch() }
+        var shortAnswers = 0
+        while (result.isFailure && shortAnswers < 10) {
+            assertTrue(result.exceptionOrNull() is IOException)
+            assertEquals(kept + 90_000, track().keepIfUsable())
+            kept = part.length()
+            shortAnswers++
+            result = runCatching { fetch() }
+        }
+        assertTrue(result.getOrThrow())
+        assertEquals(3, shortAnswers)
+        assertFinishedAs(old)
+    }
+
+    @Test
+    fun `part of a file nobody asked for is refused`() {
+        server.cap = 100_000
+        assertTrue(runCatching { fetch() }.exceptionOrNull() is IOException)
+        assertEquals(emptyList<String>(), dir.list()!!.toList())
+    }
+
+    @Test
+    fun `a rest shorter than announced is not accepted and continues later`() {
+        stopAfter(200_000)
+        val kept = part.length()
+        server.bodyOff = -1_000
+        assertTrue(runCatching { fetch() }.exceptionOrNull() is IOException)
+        assertTrue(track().keepIfUsable() > kept)
+
+        server.bodyOff = 0
+        assertTrue(fetch())
+        assertFinishedAs(old)
+    }
+
+    @Test
+    fun `a rest longer than announced drops the track`() {
+        stopAfter(200_000)
+        server.bodyOff = 1_000
+        assertTrue(runCatching { fetch() }.exceptionOrNull() is IOException)
+        assertEquals(emptyList<String>(), dir.list()!!.toList())
+    }
+
+    @Test
+    fun `a full disk drops the partial and its note`() {
+        val full = File("/dev/full")
+        assumeTrue(full.exists())
+        Files.createSymbolicLink(part.toPath(), full.toPath())
+        assertTrue(runCatching { fetch() }.exceptionOrNull() is PartialStorageException)
+        assertEquals(emptyList<String>(), dir.list()!!.toList())
+    }
+
+    @Test
+    fun `an old note does not survive a fresh start`() {
+        for (writable in listOf(true, false)) {
+            server.file = old
+            server.etag = "W/\"old\""
+            stopAfter(200_000)
+            if (!writable) assertTrue(note.setWritable(false))
+            server.file = Random(2).nextBytes(400_000)
+            server.etag = "W/\"new\""
+            var atStart: String? = null
+            var first = true
+            assertTrue(fetch {
+                if (first) atStart = note.takeIf { it.exists() }?.readText()
+                first = false
+                true
+            })
+            assertFalse("old note left: $atStart", atStart.orEmpty().contains("old"))
+            assertFinishedAs(server.file)
+            track().discard()
+        }
     }
 
     // ─── Leftovers ───────────────────────────────────────────────────────────

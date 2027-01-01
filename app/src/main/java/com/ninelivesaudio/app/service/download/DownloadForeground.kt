@@ -17,7 +17,8 @@ import kotlin.time.Duration.Companion.seconds
 // the background per day. At the limit WorkManager stops the drain and queues
 // it again at once, and Android then refuses the foreground service until the
 // user opens the app. Without one, the drain would get about ten minutes at a
-// time, and a stopped book restarts its current file. So a refused drain ends,
+// time, and a stopped book continues its current file only when the server can
+// confirm it is the same one, starting it over otherwise. So a refused drain ends,
 // leaves every row as it was, and the next app open starts the queue again.
 
 /**

@@ -23,13 +23,14 @@ import com.ninelivesaudio.app.service.SettingsManager
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.OkHttpClient
 import okhttp3.ResponseBody
-import java.io.Closeable
 import java.io.File
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -38,8 +39,8 @@ import kotlin.time.Duration.Companion.seconds
 
 /**
  * Streams an audiobook's audio files to disk: `.part`-then-atomic-rename,
- * skip-already-finished, per-file retry with exponential backoff, throttled
- * progress persistence, and cancellation cleanup.
+ * skip-already-finished, continue-a-half-finished-one ([fetchTrack]), per-file
+ * retry with exponential backoff, and throttled progress persistence.
  *
  * This is the side-effecting core of downloading, pulled out of DownloadManager
  * so it can be driven either by the legacy in-process scope or by a WorkManager
@@ -55,10 +56,10 @@ class DownloadEngine @Inject constructor(
     private val settingsManager: SettingsManager,
     private val ownership: DownloadOwnership,
     private val database: AppDatabase,
+    private val httpClient: OkHttpClient,
 ) {
     companion object {
         private const val TAG = "DownloadEngine"
-        private const val BUFFER_SIZE = 81_920 // 80 KB
     }
 
     /**
@@ -70,9 +71,9 @@ class DownloadEngine @Inject constructor(
      * Returns null without touching anything when the row is gone or no longer
      * Queued or Downloading by the time the engine claims it. Also null when
      * the row moved on mid-download (cancelled, paused, deleted, queued again):
-     * the engine then deletes its current `.part` file and stops, writing
-     * nothing more. The claim, every row write and the completion go through
-     * [DownloadOwnership], see the rule there.
+     * the engine then stops, writing nothing more. Its current `.part` file
+     * stays for a later run unless the row is gone. The claim, every row write
+     * and the completion go through [DownloadOwnership], see the rule there.
      */
     suspend fun download(
         item: DownloadItem,
@@ -171,7 +172,6 @@ class DownloadEngine @Inject constructor(
 
             val fileName = fileNames[i]
             val finalPath = File(downloadDir, fileName)
-            val partPath = File(downloadDir, "$fileName.part")
 
             // Skip if already downloaded
             if (shouldSkipDownloadedFile(finalPath.exists(), finalPath.length())) {
@@ -183,69 +183,40 @@ class DownloadEngine @Inject constructor(
             // Retry loop for the CURRENT file. The old code used `continue`
             // in the catch block which advanced the for-loop index, skipping
             // the failed file instead of retrying it.
+            val partial = PartialTrack(downloadDir, fileName, itemId = book.id, ino = audioFile.ino)
+            val bytesBeforeFile = downloadedBytes
             var retryCount = 0
             var fileSuccess = false
             while (!fileSuccess) {
-                // Snapshot byte count before this attempt — used to revert on retry
-                val bytesBeforeAttempt = downloadedBytes
-
                 try {
                     // Stream the file
                     if (audioFile.ino.isBlank()) {
                         throw Exception("Missing audio file identifier for $fileName")
                     }
 
-                    // A cancel (pause, cancel, delete, a stopped drain) cancels
-                    // the call, which frees a read stuck on a stalled server at
-                    // once instead of at the read timeout. See closeOnCancel.
-                    val call = api.getAudioFileStream(book.id, audioFile.ino)
-                    val rowStillOurs = closeOnCancel(Closeable { call.cancel() }) {
-                        val response = call.execute()
-                        val body = response.body()
-                        if (!response.isSuccessful || body == null) {
-                            // Close the (error) body so the streaming connection is
-                            // returned to the pool instead of leaking a socket/fd on
-                            // every failed attempt (e.g. 401 after token expiry).
-                            response.errorBody()?.close()
-                            body?.close()
-                            throw Exception("HTTP ${response.code()}: Failed to download $fileName")
-                        }
+                    // Sent through the client itself, so a resume can add its
+                    // headers. The API only builds the request.
+                    val request = api.getAudioFileStream(book.id, audioFile.ino).request()
+                    val rowStillOurs = fetchTrack(httpClient, request, partial) { fileBytes ->
+                        downloadedBytes = bytesBeforeFile + fileBytes
 
-                        body.use {
-                            partPath.outputStream().buffered().use { output ->
-                                body.byteStream().use { input ->
-                                    val buffer = ByteArray(BUFFER_SIZE)
-                                    var bytesRead: Int
+                        // Throttled progress updates (time + byte delta)
+                        val now = System.currentTimeMillis()
+                        val bytesDelta = downloadedBytes - lastPersistedBytes
+                        val timeDelta = now - lastPersistedAt
 
-                                    while (input.read(buffer).also { bytesRead = it } > 0) {
-                                        currentCoroutineContext().ensureActive()
-                                        output.write(buffer, 0, bytesRead)
-                                        downloadedBytes += bytesRead
-
-                                        // Throttled progress updates (time + byte delta)
-                                        val now = System.currentTimeMillis()
-                                        val bytesDelta = downloadedBytes - lastPersistedBytes
-                                        val timeDelta = now - lastPersistedAt
-
-                                        if (shouldPersistProgress(bytesDelta, timeDelta)) {
-                                            download = download.copy(downloadedBytes = downloadedBytes)
-                                            if (!recordProgress(downloadedBytes, totalBytes)) {
-                                                return@closeOnCancel false
-                                            }
-                                            onProgress(download.id, downloadedBytes, totalBytes)
-                                            lastPersistedBytes = downloadedBytes
-                                            lastPersistedAt = now
-                                        }
-                                    }
-                                }
-                            }
+                        if (shouldPersistProgress(bytesDelta, timeDelta)) {
+                            download = download.copy(downloadedBytes = downloadedBytes)
+                            if (!recordProgress(downloadedBytes, totalBytes)) return@fetchTrack false
+                            onProgress(download.id, downloadedBytes, totalBytes)
+                            lastPersistedBytes = downloadedBytes
+                            lastPersistedAt = now
                         }
                         true
                     }
                     if (!rowStillOurs) {
-                        // The row moved on while this engine ran on. Leave
-                        // nothing half written behind.
-                        partPath.delete()
+                        // The row moved on while this engine ran on.
+                        dropPartialIfCancelled(item.id, partial)
                         return null
                     }
 
@@ -254,9 +225,10 @@ class DownloadEngine @Inject constructor(
                     // (see commitTrackFile). A row that moved on stops the engine
                     // here, and the track never appears.
                     download = download.copy(downloadedBytes = downloadedBytes)
-                    val committed = commitTrackFile(partPath, finalPath) {
+                    val committed = commitTrackFile(partial.part, finalPath) {
                         recordProgress(downloadedBytes, totalBytes)
                     }
+                    partial.forgetNote()
                     if (!committed) return null
                     fileSuccess = true
                     onProgress(download.id, downloadedBytes, totalBytes)
@@ -264,20 +236,18 @@ class DownloadEngine @Inject constructor(
                     lastPersistedAt = System.currentTimeMillis()
 
                 } catch (e: CancellationException) {
-                    // The drain worker was stopped (pause/cancel/system kill). Clean
-                    // up the partial file and rethrow so cancellation propagates
-                    // properly. The DownloadManager facade owns the resulting Room
-                    // status; an interrupted item stays Downloading so the next drain
-                    // worker resumes it (the engine skips already-finished files).
-                    try { partPath.delete() } catch (cleanupError: Exception) {
-                        // Ignore cleanup errors - file may already be deleted
-                    }
+                    // The drain worker was stopped (pause/cancel/system kill). The
+                    // partial file stays for the next run, and rethrowing lets the
+                    // cancellation propagate properly. The DownloadManager facade
+                    // owns the resulting Room status and removes the partial on a
+                    // cancel; an interrupted item stays Downloading so the next
+                    // drain worker resumes it.
+                    withContext(NonCancellable) { dropPartialIfCancelled(item.id, partial) }
                     throw e
                 } catch (e: Exception) {
-                    try { partPath.delete() } catch (cleanupError: Exception) {
-                        // Ignore cleanup errors - file may already be deleted
-                    }
-                    downloadedBytes = bytesBeforeAttempt
+                    // A failure keeps the partial too: the next attempt, or a
+                    // Retry tap, asks the server whether it still fits.
+                    downloadedBytes = bytesBeforeFile + partial.keepIfUsable()
 
                     retryCount++
                     if (retryCount < maxRetries) {
@@ -291,7 +261,10 @@ class DownloadEngine @Inject constructor(
                             errorMessage = "$fileName: ${e.message}",
                             downloadedBytes = downloadedBytes,
                         )
-                        if (!recordFailure(download.errorMessage!!, downloadedBytes)) return null
+                        if (!recordFailure(download.errorMessage!!, downloadedBytes)) {
+                            dropPartialIfCancelled(item.id, partial)
+                            return null
+                        }
                         return download
                     }
                 }
@@ -341,6 +314,15 @@ class DownloadEngine @Inject constructor(
         }
         // Cancelled or deleted while finishing: nothing was written back.
         return if (committed) completed else completed.copy(status = DownloadStatus.Cancelled)
+    }
+
+    /**
+     * Keep [partial] for later unless the download is gone. A cancel normally
+     * removes it itself, but not while an engine it could not stop in time was
+     * still writing.
+     */
+    private suspend fun dropPartialIfCancelled(downloadId: String, partial: PartialTrack) {
+        if (downloadItemDao.getById(downloadId) == null) partial.discard() else partial.keepIfUsable()
     }
 
     /**
@@ -466,6 +448,11 @@ class DownloadEngine @Inject constructor(
         }
         return root.also { it.mkdirs() }
     }
+
+    /** Every root a download may have been written to, as far as the settings still know. */
+    internal fun downloadRoots(): List<File> =
+        listOf(defaultBasePath(), resolveDownloadRoot(settingsManager.currentSettings.downloadPath, defaultBasePath()).first)
+            .distinct()
 
     /** App-specific external storage, the fallback root. */
     private fun defaultBasePath(): File {

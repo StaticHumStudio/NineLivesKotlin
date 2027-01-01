@@ -314,6 +314,22 @@ class DownloadOwnershipTest {
     }
 
     @Test
+    fun `cancelling a resumed book still in the queue removes its half downloaded track`() = runBlocking {
+        val root = tempFolder.newFolder("Audiobookshelf")
+        val dir = folder(root, "Herman Melville - Moby-Dick", "01.mp3")
+        PartialTrack(dir, "02.mp3", "A", "2").open(0, "\"v\"", 9, 1).apply { write(ByteArray(3), 3) }.close()
+        val reads = FakeReads(root)
+        reads.books["A"] = AudioBook(id = "A", title = "Moby-Dick", author = "Herman Melville")
+        val ownership = DownloadOwnership()
+
+        ownership.noEngineOn("A") {
+            removeCancelledPartialFiles(reads, ownership, "A", startedWriting = true, partialsOnly = true)
+        }
+
+        assertEquals(listOf("01.mp3"), dir.list()!!.toList())
+    }
+
+    @Test
     fun `deleting a book while an unrelated one downloads goes ahead at once`() = runBlocking {
         val root = tempFolder.newFolder("Audiobookshelf")
         val dir = folder(root, "Herman Melville - Moby-Dick", "01.mp3")

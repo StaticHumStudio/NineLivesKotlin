@@ -46,9 +46,9 @@ internal fun notificationCancelTarget(downloadId: String?, rows: List<DownloadIt
  *
  * WorkManager marks a cancelled drain finished as soon as the cancel is
  * recorded, and the stop wait gives up after ten seconds, but a read stuck on
- * a stalled server only unwinds at the 60 second read timeout. Its cleanup
- * then deletes the book's `.part` file, the one a replacement drain may be
- * writing by then. Holding one process-wide lock across the whole run, cleanup
+ * a stalled server only unwinds at the 60 second read timeout. Until then it
+ * can still write the book's `.part` file and its note, the ones a replacement
+ * drain would continue. Holding one process-wide lock across the whole run, cleanup
  * included, means a replacement engine cannot start until the old one has
  * actually exited. [onStart] runs only once the lock is held, so whatever it
  * records names the engine that is really running.

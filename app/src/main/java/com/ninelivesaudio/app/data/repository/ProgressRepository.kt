@@ -15,6 +15,7 @@ import com.ninelivesaudio.app.data.local.entity.OfflineListeningSessionEntity
 import com.ninelivesaudio.app.data.local.entity.PendingProgressEntity
 import com.ninelivesaudio.app.data.local.entity.PlaybackProgressEntity
 import com.ninelivesaudio.app.data.remote.ApiService
+import com.ninelivesaudio.app.data.remote.AuthInterceptor
 import com.ninelivesaudio.app.data.remote.LocalSessionSync
 import com.ninelivesaudio.app.data.remote.ProgressAccountScope
 import com.ninelivesaudio.app.data.remote.ServerClock
@@ -859,12 +860,12 @@ class ProgressRepository @Inject constructor(
         val currentRows = rows.filterNot { it.id in staleRowIds }
         val latest = currentRows.maxByOrNull { it.id }?.takeIf { it.isAtomic == 1 }
 
-        var stored = offlineSessionDao.getForItemForUser(itemId, owner)
+        val stored = offlineSessionDao.getForItemForUser(itemId, owner)
         val bookAddedAtMs = if (latest != null) audioBookDao.getAddedAt(itemId)?.toEpochMillis() else null
         // The phone's times go in the server's time, by the offset measured
         // now. A clock changed between the save and now is not corrected.
         val shiftMs = if (latest != null || stored.isNotEmpty()) serverTimeShiftMs(serverClockOffsetNow()) else 0L
-        var plan = offlineDelivery(
+        val plan = offlineDelivery(
             itemId = itemId,
             queued = latest?.let {
                 QueuedSpot(
@@ -885,41 +886,75 @@ class ProgressRepository @Inject constructor(
             return ItemDelivery.DELIVERED
         }
 
-        // Requests carry whoever is signed in when they go out. If that stops
-        // being [owner], nothing goes, and an answer already on its way says
-        // nothing about [owner]'s listening. Null for both, and everything stays.
-        suspend fun <T : Any> asOwner(call: suspend () -> T): T? {
-            if (accountScope.known() != owner) return null
-            return withTimeoutOrNull(PROGRESS_SERVER_CALL_TIMEOUT) { call() }
+        // Nothing goes out under another sign-in than [owner]'s, and an answer
+        // that comes after another user signed in changes nothing here. Null
+        // for both, and everything stays.
+        suspend fun <T : Any> asOwner(call: suspend (AuthInterceptor.OnlyForSession) -> T): T? {
+            val signIn = apiService.signInOf(owner) ?: return null
+            return withTimeoutOrNull(PROGRESS_SERVER_CALL_TIMEOUT) { call(signIn) }
                 ?.takeIf { accountScope.known() == owner }
         }
 
         suspend fun send(sessions: List<OfflineListeningSessionEntity>): LocalSessionSync =
-            asOwner { apiService.syncLocalSessions(sessions.map { it.toApiLocalSession(shiftMs = shiftMs) }) }
+            asOwner { apiService.syncLocalSessions(sessions.map { it.toApiLocalSession(shiftMs = shiftMs) }, it) }
                 ?: LocalSessionSync.Unavailable
 
-        var outcome = send(plan.sessions)
-        val firstRefusal = outcome as? LocalSessionSync.OwnedByAnother
-        val notOurs = firstRefusal?.indexes.orEmpty().map { plan.sessions[it].id }.toSet()
-        // Sessions of ours the server moved its progress to while it refused
-        // another one's id. Not kept: after a restart the server's spot stands.
-        val landedFirst = firstRefusal?.tookProgress.orEmpty().map { plan.sessions[it] }
-        if (notOurs.isNotEmpty()) {
-            Log.w(TAG, "Sending ${notOurs.size} sessions of $itemId under new ids: theirs belong to another user")
-            // On disk before anything goes out under the new ids, so a killed
-            // app sends the same ones again and no time counts twice. The
-            // book's item lock keeps new listening out until this is done.
-            withContext(NonCancellable) {
-                database.withTransaction {
-                    stored.filter { it.id in notOurs }.forEach {
-                        offlineSessionDao.deleteById(it.id)
-                        offlineSessionDao.upsert(it.underNewId(owner))
+        // Sends [sessions], again under new ids where the server holds theirs
+        // under another user, and records on the phone what landed.
+        suspend fun deliver(sessions: List<OfflineListeningSessionEntity>): LocalSessionSync {
+            var saved = stored.filter { row -> sessions.any { it.id == row.id } }
+            var outcome = send(sessions)
+            val notOurs = (outcome as? LocalSessionSync.OwnedByAnother)?.indexes.orEmpty().map { sessions[it].id }.toSet()
+            if (notOurs.isNotEmpty()) {
+                Log.w(TAG, "Sending ${notOurs.size} sessions of $itemId under new ids: theirs belong to another user")
+                fun renamed(all: List<OfflineListeningSessionEntity>) =
+                    all.map { if (it.id in notOurs) it.underNewId(owner) else it }
+                // On disk before anything goes out under the new ids, so a killed
+                // app sends the same ones again and no time counts twice. The
+                // book's item lock keeps new listening out until this is done.
+                withContext(NonCancellable) {
+                    database.withTransaction {
+                        saved.forEach { if (it.id in notOurs) offlineSessionDao.deleteById(it.id) }
+                        renamed(saved).forEach { offlineSessionDao.upsert(it) }
                     }
                 }
+                saved = renamed(saved)
+                outcome = send(renamed(sessions))
             }
-            stored = stored.map { if (it.id in notOurs) it.underNewId(owner) else it }
-            plan = plan.copy(sessions = plan.sessions.map { if (it.id in notOurs) it.underNewId(owner) else it })
-            outcome = send(plan.sessions)
+            if (outcome is LocalSessionSync.Delivered) {
+                withContext(NonCancellable) {
+                    saved.forEach { offlineSessionDao.upsert(it.copy(syncedTimeListening = it.timeListening)) }
+                }
+            }
+            return outcome
+        }
+
+        // The newest session goes alone, and the older ones once the server has
+        // settled it. Together, the server could refuse the newest for its id,
+        // create progress from an older one, dated by when it arrived, and then
+        // refuse the newest as older than that.
+        val first = plan.sessions[plan.carrierIndex ?: 0]
+        var outcome = deliver(listOf(first))
+        val newest = outcome
+        if (newest is LocalSessionSync.Delivered) {
+            // The session sync carries no finished flag. A finished spot the
+            // server took is marked finished outright, as live playback does.
+            // One it refused may be this same spot from an earlier try whose
+            // mark failed, so the server is asked.
+            if (latest?.isFinished == 1 && plan.carrierIndex != null) {
+                val mustMark = newest.progressSynced.single() ||
+                    when (val read = asOwner { apiService.readUserProgress(itemId, it) }) {
+                        is ServerProgressRead.Found -> serverLacksOurFinishedMark(read.progress, first.currentTime)
+                        ServerProgressRead.Missing -> false
+                        ServerProgressRead.Unavailable, null -> return ItemDelivery.UNAVAILABLE
+                    }
+                if (mustMark) {
+                    val marked = asOwner { apiService.updateProgress(itemId, latest.currentTime, true, latest.duration, it) }
+                    if (marked != true) return ItemDelivery.UNAVAILABLE
+                }
+            }
+            val older = plan.sessions - first
+            if (older.isNotEmpty()) outcome = deliver(older)
         }
 
         return when (outcome) {
@@ -944,51 +979,6 @@ class ProgressRepository @Inject constructor(
             }
             is LocalSessionSync.Delivered -> {
                 refusedDeliveries.taken(owner, itemId)
-                val storedIds = stored.map { it.id }.toSet()
-                withContext(NonCancellable) {
-                    plan.sessions.filter { it.id in storedIds }.forEach { sent ->
-                        offlineSessionDao.upsert(sent.copy(syncedTimeListening = sent.timeListening))
-                    }
-                }
-                // The session sync carries no finished flag. A finished spot
-                // the server took is marked finished outright, as live
-                // playback does. One it refused may be this same spot from an
-                // earlier try whose mark failed, so the server is asked. It is
-                // also asked when an older session of ours landed first in this
-                // delivery, and may be all that the refused spot lost to.
-                val carrierIndex = plan.carrierIndex
-                if (latest != null && carrierIndex != null) {
-                    val carrier = plan.sessions[carrierIndex]
-                    val finished = latest.isFinished == 1
-                    val older = landedFirst.filter { it.id != carrier.id && it.updatedAt < carrier.updatedAt }
-                    val landed = outcome.progressSynced.getOrNull(carrierIndex) == true
-                    var mustMark = landed && finished
-                    if (!landed && (finished || older.isNotEmpty())) {
-                        when (val read = asOwner { apiService.readUserProgress(itemId) }) {
-                            is ServerProgressRead.Found -> {
-                                val onlyOlder = serverHasOnlyOurOlderSpot(read, older)
-                                val readAtMs = read.progress.lastUpdate
-                                if (finished) {
-                                    mustMark = onlyOlder || serverLacksOurFinishedMark(read.progress, carrier.currentTime)
-                                } else if (onlyOlder && readAtMs != null) {
-                                    // Dated as what was just read, the server
-                                    // takes the spot only if nothing newer came
-                                    // since. Its own date follows, so the
-                                    // listening stays on the day it happened.
-                                    // Same id and time, so it counts once.
-                                    val again = send(listOf(carrier.copy(updatedAt = readAtMs - shiftMs), carrier))
-                                    if (again !is LocalSessionSync.Delivered) return ItemDelivery.UNAVAILABLE
-                                }
-                            }
-                            ServerProgressRead.Missing -> Unit
-                            ServerProgressRead.Unavailable, null -> return ItemDelivery.UNAVAILABLE
-                        }
-                    }
-                    if (mustMark) {
-                        val marked = asOwner { apiService.updateProgress(itemId, latest.currentTime, true, carrier.duration) }
-                        if (marked != true) return ItemDelivery.UNAVAILABLE
-                    }
-                }
                 if (currentRows.isNotEmpty()) acknowledgeRows()
                 withContext(NonCancellable) {
                     serverRecordDao.insertAll(listOf(ServerProgressRecordEntity(owner, itemId)))
@@ -1583,22 +1573,6 @@ internal fun serverLacksOurFinishedMark(server: UserProgress, sentPositionSecond
     !server.isFinished &&
         kotlin.math.abs(serverProgressPositionSeconds(server, durationSeconds = null) - sentPositionSeconds) <=
         SAME_SPOT_TOLERANCE_SECONDS
-
-/**
- * Whether all the server has is progress it created from one of [older], the
- * phone's own earlier sessions whose spot it took in this delivery, while it
- * refused a newer one for its id. The older one was dated by when it arrived,
- * so the newer spot sent again lost to it. The same position alone proves
- * nothing: another device may have stopped there too.
- */
-internal fun serverHasOnlyOurOlderSpot(
-    server: ServerProgressRead.Found,
-    older: List<OfflineListeningSessionEntity>,
-): Boolean {
-    if (!server.untouched || server.progress.isFinished) return false
-    val held = serverProgressPositionSeconds(server.progress, durationSeconds = null)
-    return older.any { kotlin.math.abs(it.currentTime - held) < 0.01 }
-}
 
 /**
  * This session as a new one of [owner]'s, for an id the server holds under

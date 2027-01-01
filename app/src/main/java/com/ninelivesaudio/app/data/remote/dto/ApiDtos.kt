@@ -256,8 +256,6 @@ data class ApiUserProgress(
     val progress: Double = 0.0,
     val isFinished: Boolean = false,
     val lastUpdate: Long = 0,
-    /** When the server created this progress. */
-    val startedAt: Long = 0,
 )
 
 // ─── /api/me ─────────────────────────────────────────────────────────────

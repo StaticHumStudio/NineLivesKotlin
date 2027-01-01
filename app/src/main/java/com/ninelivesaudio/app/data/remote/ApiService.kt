@@ -43,8 +43,7 @@ enum class CredentialLoginResult { SUCCESS, REJECTED, UNREACHABLE }
  * an answer may move the phone's spot.
  */
 sealed interface ServerProgressRead {
-    /** [untouched]: nothing has changed this progress since the server created it. */
-    data class Found(val progress: UserProgress, val untouched: Boolean = false) : ServerProgressRead
+    data class Found(val progress: UserProgress) : ServerProgressRead
 
     /** HTTP 404. */
     data object Missing : ServerProgressRead
@@ -71,8 +70,6 @@ internal suspend fun readServerProgress(
                 isFinished = body.isFinished,
                 lastUpdate = if (body.lastUpdate > 0) body.lastUpdate else null,
             ),
-            // The server stamps both within the same moment when it creates it.
-            untouched = body.startedAt > 0 && kotlin.math.abs(body.lastUpdate - body.startedAt) < 1_000,
         )
     }
 } catch (cancellation: CancellationException) {
@@ -103,10 +100,9 @@ sealed interface LocalSessionSync {
     /**
      * The sessions at [indexes], in the order sent, exist on the server under
      * another user. That never changes, so under these ids they never land.
-     * The others landed, and [tookProgress] are those the server also moved
-     * the book's progress to.
+     * The others landed.
      */
-    data class OwnedByAnother(val indexes: Set<Int>, val tookProgress: Set<Int>) : LocalSessionSync
+    data class OwnedByAnother(val indexes: Set<Int>) : LocalSessionSync
 
     /** No answer, or one that cannot be read. Try again later. */
     data object Unavailable : LocalSessionSync
@@ -124,10 +120,7 @@ internal fun localSessionSyncOutcome(sent: Int, results: List<LocalSessionResult
     results == null || results.size != sent || sent == 0 -> LocalSessionSync.Unavailable
     results.all { it.success } -> LocalSessionSync.Delivered(results.map { it.progressSynced })
     results.all { it.success || it.isOwnedByAnother } ->
-        LocalSessionSync.OwnedByAnother(
-            indexes = results.indices.filterNot { results[it].success }.toSet(),
-            tookProgress = results.indices.filter { results[it].success && results[it].progressSynced }.toSet(),
-        )
+        LocalSessionSync.OwnedByAnother(results.indices.filterNot { results[it].success }.toSet())
     results.any { !it.success && it.statusCode != null && it.statusCode != 404 } -> LocalSessionSync.Refused
     results.none { it.success } -> LocalSessionSync.ItemGone
     else -> LocalSessionSync.Unavailable
@@ -1080,6 +1073,7 @@ class ApiService @Inject constructor(
         currentTime: Double,
         isFinished: Boolean = false,
         duration: Double = 0.0,
+        onlyFor: AuthInterceptor.OnlyForSession? = null,
     ): Boolean = withContext(Dispatchers.IO) {
         try {
             val safeTime = currentTime.coerceAtLeast(0.0)
@@ -1094,7 +1088,8 @@ class ApiService @Inject constructor(
                     currentTime = safeTime,
                     isFinished = isFinished,
                     progress = progress,
-                )
+                ),
+                onlyFor,
             )
             response.isSuccessful
         } catch (e: Exception) {
@@ -1124,11 +1119,30 @@ class ApiService @Inject constructor(
      * Read one book's progress, telling "no progress" apart from "could not
      * ask". Unlike [getUserProgress], which returns null for both.
      */
-    suspend fun readUserProgress(itemId: String): ServerProgressRead = withContext(Dispatchers.IO) {
+    suspend fun readUserProgress(
+        itemId: String,
+        onlyFor: AuthInterceptor.OnlyForSession? = null,
+    ): ServerProgressRead = withContext(Dispatchers.IO) {
         readServerProgress(
-            fetch = { api.getUserProgress(itemId) },
+            fetch = { api.getUserProgress(itemId, onlyFor) },
             normalizeProgress = ::normalizeProgress,
         )
+    }
+
+    /**
+     * Ties a request to [userId]'s sign-in, or null when that is not who is
+     * signed in. The token is read before the user id, which a sign-in clears
+     * as it stores its own token, so the two always belong together.
+     */
+    internal suspend fun signInOf(userId: String): AuthInterceptor.OnlyForSession? {
+        val token = try {
+            settingsManager.getAuthToken()
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (_: Exception) {
+            null
+        }
+        return token?.takeIf { settingsManager.getAuthUserId()?.trim() == userId }?.let { AuthInterceptor.OnlyForSession(it) }
     }
 
     /**
@@ -1147,7 +1161,10 @@ class ApiService @Inject constructor(
         }
     }
 
-    suspend fun syncLocalSessions(sessions: List<ApiLocalSession>): LocalSessionSync = withContext(Dispatchers.IO) {
+    suspend fun syncLocalSessions(
+        sessions: List<ApiLocalSession>,
+        onlyFor: AuthInterceptor.OnlyForSession? = null,
+    ): LocalSessionSync = withContext(Dispatchers.IO) {
         try {
             val response = api.syncLocalSessions(
                 LocalSessionsRequest(
@@ -1156,7 +1173,8 @@ class ApiService @Inject constructor(
                         clientName = "NineLivesAudio",
                         deviceId = settingsManager.getDeviceId(),
                     ),
-                )
+                ),
+                onlyFor,
             )
             if (!response.isSuccessful) {
                 LocalSessionSync.Unavailable

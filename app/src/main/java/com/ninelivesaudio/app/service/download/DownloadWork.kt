@@ -32,6 +32,16 @@ fun selectNextDownload(items: List<DownloadItem>): DownloadItem? =
         )
 
 /**
+ * The row a notification's Cancel removes: the one it names, never another.
+ * Null when it names none (posted by an older version), or that row is gone or
+ * finished.
+ */
+internal fun notificationCancelTarget(downloadId: String?, rows: List<DownloadItem>): DownloadItem? =
+    rows.firstOrNull {
+        it.id == downloadId && it.status != DownloadStatus.Completed && it.status != DownloadStatus.Cancelled
+    }
+
+/**
  * Run the engine with [lock] held, bracketed by [onStart] and [onStop].
  *
  * WorkManager marks a cancelled drain finished as soon as the cancel is

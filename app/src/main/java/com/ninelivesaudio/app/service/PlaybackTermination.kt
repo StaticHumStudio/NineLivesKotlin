@@ -140,6 +140,27 @@ internal suspend fun runTerminalRetry(
 }
 
 /**
+ * A seek back into a book that just finished. Finishing handed the book back
+ * to the progress import, so the seek waits for the finish to be saved, then
+ * claims the book again, and only then moves and plays it. Unclaimed, a
+ * background sync could write over the new spot. [isCurrent] is asked again
+ * after the claim, so a stop, a load or a newer seek meanwhile wins. The
+ * claim is not undone here: a stop hands the book back itself, a load claims
+ * its own book, and a newer seek needs the claim.
+ */
+internal suspend fun runEndedSeek(
+    pending: PendingTerminalOwner,
+    bookId: String,
+    isCurrent: () -> Boolean,
+    claimOwnership: suspend () -> Boolean,
+    seek: () -> Unit,
+) {
+    pending.runAfterPending(bookId, isCurrent) {
+        if (claimOwnership() && isCurrent()) seek()
+    }
+}
+
+/**
  * Whether the loaded book's spot is new: the book played since a load or a
  * server spot placed it, or the user seeked (#118). Only then does a stop,
  * a playback error or a completion save it, queue it and send it. A stream
@@ -208,6 +229,35 @@ internal class PlayedSpot {
  */
 internal fun seekIsUsers(appPositioning: Boolean, bookLoading: Boolean, playbackState: PlaybackState): Boolean =
     !appPositioning && !bookLoading && playbackState != PlaybackState.LOADING
+
+/**
+ * How far a resume steps back after a pause, so the listener catches the
+ * thread again. Not at all once they moved the book themselves while it was
+ * paused ([seekIsUsers]): they just picked that spot. A new pause or a load
+ * forgets the pick, and so does the resume that used it.
+ */
+internal class ResumeRewind {
+    private var spotPicked = false
+
+    fun userSeeked() {
+        spotPicked = true
+    }
+
+    /** A new pause or a load. A seek before it no longer counts. */
+    fun reset() {
+        spotPicked = false
+    }
+
+    fun seconds(mode: String, flatSeconds: Int, pausedMs: Long): Int = when {
+        spotPicked -> 0
+        mode == "flat" -> flatSeconds
+        pausedMs < 30_000 -> 0
+        pausedMs < 120_000 -> 5
+        pausedMs < 600_000 -> 15
+        pausedMs < 3_600_000 -> 30
+        else -> 60
+    }
+}
 
 /**
  * Close a server session, after any of its listening already on the way to

@@ -934,27 +934,32 @@ class ProgressRepository @Inject constructor(
         // create progress from an older one, dated by when it arrived, and then
         // refuse the newest as older than that.
         val first = plan.sessions[plan.carrierIndex ?: 0]
-        var outcome = deliver(listOf(first))
-        val newest = outcome
-        if (newest is LocalSessionSync.Delivered) {
-            // The session sync carries no finished flag. A finished spot the
-            // server took is marked finished outright, as live playback does.
-            // One it refused may be this same spot from an earlier try whose
-            // mark failed, so the server is asked.
-            if (latest?.isFinished == 1 && plan.carrierIndex != null) {
-                val mustMark = newest.progressSynced.single() ||
-                    when (val read = asOwner { apiService.readUserProgress(itemId, it) }) {
-                        is ServerProgressRead.Found -> serverLacksOurFinishedMark(read.progress, first.currentTime)
-                        ServerProgressRead.Missing -> false
-                        ServerProgressRead.Unavailable, null -> return ItemDelivery.UNAVAILABLE
-                    }
-                if (mustMark) {
-                    val marked = asOwner { apiService.updateProgress(itemId, latest.currentTime, true, latest.duration, it) }
-                    if (marked != true) return ItemDelivery.UNAVAILABLE
+        val newest = deliver(listOf(first))
+        val older = plan.sessions - first
+        val outcome = if (newest is LocalSessionSync.Delivered && older.isNotEmpty()) deliver(older) else newest
+
+        // The session sync carries no finished flag. A finished spot the
+        // server took is marked finished outright, as live playback does. The
+        // mark goes last: a server can date the newest spot too early, and an
+        // older session then lands over it and clears the finish.
+        if (newest is LocalSessionSync.Delivered && outcome is LocalSessionSync.Delivered &&
+            latest?.isFinished == 1 && plan.carrierIndex != null
+        ) {
+            // When the server took the newest spot and then the last request
+            // too, what it holds is ours. Otherwise it is asked: another
+            // device may have come in since, or a refused spot may be this
+            // same one from an earlier try whose mark failed.
+            val holdsOurs = newest.progressSynced.single() && outcome.progressSynced.any { it }
+            val mustMark = holdsOurs ||
+                when (val read = asOwner { apiService.readUserProgress(itemId, it) }) {
+                    is ServerProgressRead.Found -> serverLacksOurFinishedMark(read.progress, first.currentTime)
+                    ServerProgressRead.Missing -> false
+                    ServerProgressRead.Unavailable, null -> return ItemDelivery.UNAVAILABLE
                 }
+            if (mustMark) {
+                val marked = asOwner { apiService.updateProgress(itemId, latest.currentTime, true, latest.duration, it) }
+                if (marked != true) return ItemDelivery.UNAVAILABLE
             }
-            val older = plan.sessions - first
-            if (older.isNotEmpty()) outcome = deliver(older)
         }
 
         return when (outcome) {

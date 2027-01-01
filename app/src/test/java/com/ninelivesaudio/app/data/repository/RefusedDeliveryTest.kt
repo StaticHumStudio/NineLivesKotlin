@@ -315,10 +315,19 @@ class RefusedDeliveryTest {
         var instead: (id: String) -> String? = { null }
         var patchStatus = 200
 
+        /**
+         * Makes the book one with progress at 1 s on a server 5 hours behind
+         * UTC (seen on 2.39.0 and 3.0.1): a session's date is stored 5 hours
+         * early, its end spot finishes the book, and a mark on a finished
+         * book saves nothing.
+         */
+        fun behindUtc() = apply { at = 1.0; date = 1_794_600_000_000L; lagMs = 5 * 3_600_000L }
+        private var lagMs = 0L
+
         init {
             server.onSession = { id -> instead(id) ?: if (id in taken) notOurs else land(id) }
             server.onProgress = { method, _ ->
-                if (method == "PATCH" && patchStatus == 200) { finished = true; date = arrivals }
+                if (method == "PATCH" && patchStatus == 200 && !(finished && lagMs > 0)) { finished = true; at = 3_600.0; date = arrivals }
                 when {
                     method == "PATCH" -> patchStatus to ""
                     at == null -> 404 to ""
@@ -327,13 +336,14 @@ class RefusedDeliveryTest {
             }
         }
 
-        private fun land(id: String): String {
+        fun land(id: String): String {
             val (position, updatedAt) = Regex(""""id":"$id",.*?"currentTime":([0-9.]+).*?"updatedAt":([0-9]+)""")
                 .find(server.syncs().last().body)!!.destructured
             val takes = at == null || updatedAt.toLong() >= date
             if (takes) {
-                date = if (at == null) arrivals else updatedAt.toLong()
+                date = if (at == null) arrivals else updatedAt.toLong() - lagMs
                 at = position.toDouble()
+                if (lagMs > 0) finished = position.toDouble() > 3_590
             }
             return """{"id":"$id","success":true,"progressSynced":$takes}"""
         }
@@ -370,10 +380,11 @@ class RefusedDeliveryTest {
 
     @Test
     fun `another device's progress stands, before the delivery and between its requests`() {
-        for (between in listOf(false, true)) for (finished in listOf(false, true)) onPhone { server, phone ->
+        for (behindUtc in listOf(false, true)) for (between in listOf(false, true)) for (finished in listOf(false, true)) onPhone { server, phone ->
             if (finished) phone.finished("book") else phone.listenedTo("book")
             phone.olderSessionToo()
             val book = ServerBook(server, taken = setOf("session-book"))
+            if (behindUtc) book.behindUtc()
             fun otherDevice() { book.at = 700.0; book.finished = false; book.date = book.arrivals + 5_000 }
             if (between) book.instead = { id -> if (id == "older") otherDevice(); null } else otherDevice()
 
@@ -407,13 +418,107 @@ class RefusedDeliveryTest {
     }
 
     @Test
-    fun `a book that goes away between the two requests is dropped`() = onPhone { server, phone ->
-        phone.listenedTo("book")
+    fun `a book that is gone at either request is dropped`() {
+        for (at in listOf("session-book", "older")) for (finished in listOf(false, true)) onPhone { server, phone ->
+            if (finished) phone.finished("book") else phone.listenedTo("book")
+            phone.olderSessionToo()
+            ServerBook(server).instead = { id -> gone.takeIf { id == at } }
+            assertTrue(phone.flush())
+            assertEquals(0 to 0, phone.unsent("book"))
+            assertTrue(phone.repository.serverSaidGone("book"))
+            assertEquals(0, server.finishedRequests())
+        }
+    }
+
+    @Test
+    fun `a finish survives an older session that lands over it`() {
+        for (taken in listOf(emptySet(), setOf("session-book"))) onPhone { server, phone ->
+            phone.finished("book")
+            phone.olderSessionToo()
+            val book = ServerBook(server, taken).behindUtc()
+
+            assertTrue(phone.flush())
+
+            assertTrue(book.finished)
+            assertEquals(3_600.0, book.at!!, 0.0)
+            assertEquals(1, server.finishedRequests())
+            assertEquals(listOf(60.0, 60.0), server.listened(refusing = taken).values.toList())
+            assertEquals(0 to 0, phone.unsent("book"))
+        }
+    }
+
+    @Test
+    fun `a finish waits for an older session that landed over it without an answer`() = onPhone { server, phone ->
+        phone.finished("book")
         phone.olderSessionToo()
-        ServerBook(server).instead = { id -> gone.takeIf { id == "older" } }
+        val book = ServerBook(server).behindUtc()
+        book.instead = { id -> if (id == "older") { book.land(id); "no answer" } else null }
+        assertFalse(phone.flush())
+        assertEquals(40.0, book.at!!, 0.0)
+        assertEquals(1 to 1, phone.unsent("book"))
+        assertEquals(0, server.finishedRequests())
+
+        book.instead = { null }
         assertTrue(phone.flush())
+        assertTrue(book.finished)
+        assertEquals(3_600.0, book.at!!, 0.0)
         assertEquals(0 to 0, phone.unsent("book"))
-        assertTrue(phone.repository.serverSaidGone("book"))
+        assertEquals(mapOf("session-book" to 60.0, "older" to 60.0), server.listened(refusing = emptySet()))
+    }
+
+    @Test
+    fun `a mark that failed after the older session landed goes on the next try, unless another device came in`() {
+        for (behindUtc in listOf(false, true)) for (otherDevice in listOf(false, true)) onPhone { server, phone ->
+            phone.finished("book")
+            phone.olderSessionToo()
+            val book = ServerBook(server)
+            if (behindUtc) book.behindUtc()
+            book.patchStatus = 500
+            assertFalse(phone.flush())
+            // Behind UTC the older spot won. Elsewhere the end spot stands.
+            assertEquals(if (behindUtc) 40.0 else 3_600.0, book.at!!, 0.0)
+            assertFalse(book.finished)
+            assertEquals(1 to 0, phone.unsent("book"))
+
+            book.patchStatus = 200
+            if (otherDevice) { book.at = 700.0; book.date = book.arrivals + 5_000 }
+            assertTrue(phone.flush())
+            assertEquals(!otherDevice, book.finished)
+            assertEquals(if (otherDevice) 700.0 else 3_600.0, book.at!!, 0.0)
+            assertEquals(if (otherDevice) 1 else 2, server.finishedRequests())
+            assertEquals(mapOf("session-book" to 60.0, "older" to 60.0), server.listened(refusing = emptySet()))
+            assertEquals(0 to 0, phone.unsent("book"))
+        }
+    }
+
+    /** The other device's own offline listening can arrive in between, dated too early as well. */
+    @Test
+    fun `a finish the server turned down is not marked because an older session landed`() = onPhone { server, phone ->
+        phone.finished("book")
+        phone.olderSessionToo()
+        val book = ServerBook(server).behindUtc()
+        book.at = 700.0
+        book.date = book.arrivals + 5_000
+        book.instead = { id -> if (id == "older") book.date = 1_794_600_000_000L; null }
+        assertTrue(phone.flush())
+        assertEquals(40.0, book.at!!, 0.0)
+        assertEquals(0, server.finishedRequests())
+    }
+
+    @Test
+    fun `a finish waits when the server cannot be read after the older session`() = onPhone { server, phone ->
+        phone.finished("book")
+        phone.olderSessionToo()
+        val book = ServerBook(server)
+        val answers = server.onProgress
+        server.onProgress = { _, _ -> 500 to "" }
+        assertFalse(phone.flush())
+        assertEquals(1 to 0, phone.unsent("book"))
+        assertEquals(0, server.finishedRequests())
+
+        server.onProgress = answers
+        assertTrue(phone.flush())
+        assertTrue(book.finished)
     }
 
     /** The stop queued its spot just before its session, as the player does. The track sum can run short. */
@@ -426,7 +531,8 @@ class RefusedDeliveryTest {
         val book = ServerBook(server, taken = setOf("session-book"))
         book.patchStatus = 500
         repeat(2) { assertFalse(phone.flush()) }
-        assertEquals(1 to 1, phone.unsent("book"))
+        // The older session landed before the mark was tried.
+        assertEquals(1 to 0, phone.unsent("book"))
 
         book.patchStatus = 200
         assertTrue(phone.flush())

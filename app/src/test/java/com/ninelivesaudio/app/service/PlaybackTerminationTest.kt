@@ -12,6 +12,39 @@ import org.junit.Test
 import kotlin.time.Duration.Companion.seconds
 
 class PlaybackTerminationTest {
+    // Finishing released the book, so a sync could write over the spot the
+    // listener jumped back to.
+    @Test
+    fun `a seek back into a finished book waits for its save, claims it, then moves`() = runBlocking {
+        val pending = PendingTerminalOwner()
+        val gate = CompletableDeferred<Unit>()
+        val calls = mutableListOf<String>()
+        pending.launch(this, "a") { gate.await(); calls += "saved" }
+        val seek = async {
+            runEndedSeek(pending, "a", isCurrent = { true }, claimOwnership = { calls += "claim"; true }) { calls += "seek" }
+        }
+        yield()
+        assertEquals(emptyList<String>(), calls)
+        gate.complete(Unit)
+        seek.await()
+        assertEquals(listOf("saved", "claim", "seek"), calls)
+    }
+
+    @Test
+    fun `a stop or a newer seek during the claim wins over a seek on a finished book`() = runBlocking {
+        var current = true
+        var moved = false
+        runEndedSeek(PendingTerminalOwner(), "a", { current }, claimOwnership = { current = false; true }) { moved = true }
+        assertFalse(moved)
+    }
+
+    @Test
+    fun `a seek on a finished book that cannot claim it does not move it`() = runBlocking {
+        var moved = false
+        runEndedSeek(PendingTerminalOwner(), "a", { true }, claimOwnership = { false }) { moved = true }
+        assertFalse(moved)
+    }
+
     @Test
     fun `completed multi track book replays from first track start`() {
         assertEquals(PlaybackResumePoint(0, 0), playbackResumePoint(Player.STATE_ENDED, 7, 40_000))

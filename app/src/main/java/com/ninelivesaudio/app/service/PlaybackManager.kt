@@ -1526,8 +1526,10 @@ class PlaybackManager @Inject constructor(
         disconnectBarrier.lower()
     }
 
-    // Auto-rewind: timestamp of last pause
+    // Auto-rewind: timestamp of last pause. A seek leaves it alone, since a
+    // null also makes Play ask the server first (see resumeAsksServerFirst).
     private var pausedAtTimestamp: Long? = null
+    private val resumeRewind = ResumeRewind()
 
     // A finished book reopened parked at its end (see loadPlacement). The
     // screen shows the end while the player waits at 0:00. Play starts the
@@ -1629,6 +1631,7 @@ class PlaybackManager @Inject constructor(
             },
             markPaused = {
                 pausedAtTimestamp = System.currentTimeMillis()
+                resumeRewind.reset()
                 pendingPauseSnapshot = capturePlaybackProgressSnapshot()
             },
             syncPause = {
@@ -2001,6 +2004,7 @@ class PlaybackManager @Inject constructor(
             // indexes them.
             serverListening = ServerSessionListening()
             pausedAtTimestamp = null
+            resumeRewind.reset()
 
             // Ensure persistent player and session exist
             initSession()
@@ -2951,10 +2955,7 @@ class PlaybackManager @Inject constructor(
             val pausedAt = pausedAtTimestamp
             if (pausedAt != null) {
                 val pausedMs = System.currentTimeMillis() - pausedAt
-                val rewindSeconds = when (settings.autoRewindMode) {
-                    "flat" -> settings.autoRewindSeconds
-                    else -> smartRewindSeconds(pausedMs)
-                }
+                val rewindSeconds = resumeRewind.seconds(settings.autoRewindMode, settings.autoRewindSeconds, pausedMs)
                 if (rewindSeconds > 0) {
                     val current = _position.value
                     val target = (current - rewindSeconds.seconds).coerceAtLeast(Duration.ZERO)
@@ -2965,16 +2966,7 @@ class PlaybackManager @Inject constructor(
             }
             pausedAtTimestamp = null
         }
-    }
-
-    private fun smartRewindSeconds(pausedMs: Long): Int {
-        return when {
-            pausedMs < 30_000     -> 0
-            pausedMs < 120_000    -> 5
-            pausedMs < 600_000    -> 15
-            pausedMs < 3_600_000  -> 30
-            else                  -> 60
-        }
+        resumeRewind.reset()
     }
 
     fun pause() {
@@ -3161,25 +3153,54 @@ class PlaybackManager @Inject constructor(
         val player = exoPlayer
         val bookId = _currentBook.value?.id
         if (player?.playbackState == Player.STATE_ENDED && bookId != null) {
-            scope.launch {
-                pendingTerminalOwner.runAfterPending(
-                    bookId = bookId,
-                    isCurrent = {
-                        _currentBook.value?.id == bookId &&
-                            exoPlayer === player &&
-                            player.playbackState == Player.STATE_ENDED
-                    },
-                ) {
-                    seekToPosition(position)
-                    _position.value = position
-                    updateCurrentChapter(position)
-                }
+            seekFromEnd(player, bookId) {
+                seekToPosition(position)
+                _position.value = position
+                updateCurrentChapter(position)
             }
             return
         }
         seekToPosition(position)
         _position.value = position
         updateCurrentChapter(position)
+    }
+
+    // Counts seeks on a finished book, so only the newest one lands.
+    private var endedSeekRequest = 0L
+
+    /**
+     * Runs [seek] on a book that just finished, once the book is claimed for
+     * playback again ([runEndedSeek]). It never asks the server for a spot:
+     * the listener just picked one.
+     */
+    private fun seekFromEnd(player: ExoPlayer, bookId: String, seek: () -> Unit) {
+        val request = ++endedSeekRequest
+        val generation = playbackGeneration
+        // Safe off the main thread, unlike the player's own state.
+        val stillThisBook = {
+            _currentBook.value?.id == bookId &&
+                stagedLoad.book.value == null &&
+                playbackGeneration == generation
+        }
+        scope.launch {
+            runEndedSeek(
+                pending = pendingTerminalOwner,
+                bookId = bookId,
+                isCurrent = {
+                    stillThisBook() &&
+                        request == endedSeekRequest &&
+                        exoPlayer === player &&
+                        player.playbackState == Player.STATE_ENDED
+                },
+                claimOwnership = { syncManager.setActivePlaybackItem(bookId, stillThisBook) },
+                seek = {
+                    // Finishing let go of the app's controller. The retry
+                    // reconnects it the same way.
+                    startPlaybackService()
+                    seek()
+                },
+            )
+        }
     }
 
     fun skipForward(seconds: Int = 30) {
@@ -3472,25 +3493,16 @@ class PlaybackManager @Inject constructor(
         if (wasEnded) {
             val bookId = _currentBook.value?.id ?: return
             val player = exoPlayer ?: return
-            scope.launch {
-                pendingTerminalOwner.runAfterPending(
-                    bookId = bookId,
-                    isCurrent = {
-                        _currentBook.value?.id == bookId &&
-                            exoPlayer === player &&
-                            player.playbackState == Player.STATE_ENDED
-                    },
-                ) {
-                    seekToPosition(chapterStart)
-                    _position.value = chapterStart
-                    updateCurrentChapter(chapterStart)
-                    _currentChapter.value = chapter
-                    _currentChapterIndex.value = chapterIndex
-                    chapterPlayer?.currentChapter = chapter
-                    chapterPlayer?.currentChapterIndex = chapterIndex
-                    player.prepare()
-                    player.playWhenReady = true
-                }
+            seekFromEnd(player, bookId) {
+                seekToPosition(chapterStart)
+                _position.value = chapterStart
+                updateCurrentChapter(chapterStart)
+                _currentChapter.value = chapter
+                _currentChapterIndex.value = chapterIndex
+                chapterPlayer?.currentChapter = chapter
+                chapterPlayer?.currentChapterIndex = chapterIndex
+                player.prepare()
+                player.playWhenReady = true
             }
             return
         }
@@ -3809,6 +3821,7 @@ class PlaybackManager @Inject constructor(
             )
         ) {
             playedSpot.userSeeked()
+            resumeRewind.userSeeked()
         }
         // A controller seek that reached the player directly still moves a
         // parked book off its end, to where the player now is.

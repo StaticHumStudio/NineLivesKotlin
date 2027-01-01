@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 
@@ -34,6 +35,12 @@ object DownloadNotifications {
     private const val REQ_RESUME = 2
     private const val REQ_CANCEL = 3
 
+    /** The Cancel intent's data names its download, see [cancelTargetId]. */
+    private const val CANCEL_SCHEME = "ninelives-download"
+
+    /** The download a Cancel tap was shown for. Null on a notification from an older version. */
+    fun cancelTargetId(intent: Intent): String? = intent.data?.schemeSpecificPart
+
     /** Create the (low-importance, silent) downloads channel. Idempotent. */
     fun ensureChannel(context: Context) {
         val channel = NotificationChannel(
@@ -48,7 +55,13 @@ object DownloadNotifications {
     }
 
     /** Ongoing download notification with determinate progress + Pause/Cancel. */
-    fun downloadNotification(context: Context, title: String, downloaded: Long, total: Long): Notification {
+    fun downloadNotification(
+        context: Context,
+        downloadId: String,
+        title: String,
+        downloaded: Long,
+        total: Long,
+    ): Notification {
         val indeterminate = total <= 0
         val percent = if (total > 0) {
             ((downloaded.toDouble() / total) * 100).toInt().coerceIn(0, 100)
@@ -60,17 +73,17 @@ object DownloadNotifications {
             .setContentText(if (indeterminate) "Starting..." else "$percent%")
             .setProgress(100, percent, indeterminate)
             .addAction(0, "Pause", broadcast(context, ACTION_PAUSE, REQ_PAUSE))
-            .addAction(0, "Cancel", broadcast(context, ACTION_CANCEL, REQ_CANCEL))
+            .addAction(0, "Cancel", cancelBroadcast(context, downloadId))
             .build()
     }
 
     /** Standalone "paused" notification with Resume/Cancel. */
-    fun showPaused(context: Context, title: String) {
+    fun showPaused(context: Context, downloadId: String, title: String) {
         val notification = baseBuilder(context)
             .setContentTitle("Downloads paused")
             .setContentText(title.ifBlank { "Tap Resume to continue" })
             .addAction(0, "Resume", broadcast(context, ACTION_RESUME, REQ_RESUME))
-            .addAction(0, "Cancel", broadcast(context, ACTION_CANCEL, REQ_CANCEL))
+            .addAction(0, "Cancel", cancelBroadcast(context, downloadId))
             .build()
         notify(context, PAUSED_NOTIFICATION_ID, notification)
     }
@@ -103,8 +116,13 @@ object DownloadNotifications {
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setPriority(NotificationCompat.PRIORITY_LOW)
 
-    private fun broadcast(context: Context, action: String, requestCode: Int): PendingIntent {
-        val intent = Intent(context, DownloadActionReceiver::class.java).setAction(action)
+    // The id is in the data, not an extra: extras do not tell two PendingIntents
+    // apart, so a later notification would rewrite the book an earlier one names.
+    private fun cancelBroadcast(context: Context, downloadId: String): PendingIntent =
+        broadcast(context, ACTION_CANCEL, REQ_CANCEL, Uri.fromParts(CANCEL_SCHEME, downloadId, null))
+
+    private fun broadcast(context: Context, action: String, requestCode: Int, data: Uri? = null): PendingIntent {
+        val intent = Intent(context, DownloadActionReceiver::class.java).setAction(action).setData(data)
         return PendingIntent.getBroadcast(
             context,
             requestCode,

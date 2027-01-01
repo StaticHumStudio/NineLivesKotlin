@@ -154,7 +154,7 @@ class DownloadQueueWorker(
             // there is never a second foreground-service start mid-queue.
             // Android can refuse it (see DownloadForeground.kt), which ends the drain.
             promoteOrStop(
-                promote = { setForeground(foregroundInfo(item.title, item.downloadedBytes, item.totalBytes)) },
+                promote = { setForeground(foregroundInfo(item.id, item.title, item.downloadedBytes, item.totalBytes)) },
                 isForeground = { workReachedForeground(applicationContext) },
             )
 
@@ -181,7 +181,7 @@ class DownloadQueueWorker(
                             lastNotifiedPercent = percent
                             // Runs inside the engine's retry block, so a plain
                             // exception here would fail a healthy book.
-                            promoteOrStop(promote = { setForeground(foregroundInfo(item.title, downloaded, total)) })
+                            promoteOrStop(promote = { setForeground(foregroundInfo(item.id, item.title, downloaded, total)) })
                         }
                     }
                 }
@@ -199,8 +199,9 @@ class DownloadQueueWorker(
         return Result.success()
     }
 
-    private fun foregroundInfo(title: String, downloaded: Long, total: Long): ForegroundInfo {
-        val notification = DownloadNotifications.downloadNotification(applicationContext, title, downloaded, total)
+    private fun foregroundInfo(downloadId: String, title: String, downloaded: Long, total: Long): ForegroundInfo {
+        val notification =
+            DownloadNotifications.downloadNotification(applicationContext, downloadId, title, downloaded, total)
         // minSdk is 30, so the typed foreground service is always available.
         return ForegroundInfo(
             DownloadNotifications.NOTIFICATION_ID,

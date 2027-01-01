@@ -1,5 +1,7 @@
 package com.ninelivesaudio.app.service
 
+import android.app.Notification
+import android.app.NotificationManager
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.SharedPreferences
@@ -29,16 +31,20 @@ import com.ninelivesaudio.app.entitlement.WorkManagerTrialReminderScheduler
 import com.ninelivesaudio.app.service.DownloadManager.QueueResult
 import com.ninelivesaudio.app.service.DownloadManager.ResumeResult
 import com.ninelivesaudio.app.service.download.DownloadEngine
+import com.ninelivesaudio.app.service.download.DownloadNotifications
 import com.ninelivesaudio.app.service.download.DownloadOwnership
 import com.ninelivesaudio.app.service.download.DownloadSlotStore
+import com.ninelivesaudio.app.service.download.DrainRun
 import java.io.File
 import java.io.IOException
 import java.lang.reflect.Proxy
+import java.util.UUID
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
@@ -221,6 +227,58 @@ class DownloadManagerRowsInstrumentedTest {
         manager.resolveSlotAfterEntitlementDrop()
 
         for (id in listOf("a", "b")) assertEquals(ResumeResult.BLOCKED_BY_FREE_SLOT, manager.resumeDownload(id))
+    }
+
+    @Test
+    fun theNotificationCancelsTheBookItNames() = runBlocking {
+        put("older", "A", DownloadStatus.Downloading, startedAt = 1)
+        put("shown", "B", DownloadStatus.Downloading, startedAt = 2)
+
+        manager.cancelFromNotification("shown")
+
+        assertEquals(listOf("older"), rows.getAll().map { it.id })
+    }
+
+    @Test
+    fun thePausedNotificationMovesToTheBookThatIsLeftAndThenGoes() = runBlocking {
+        InstrumentationRegistry.getInstrumentation().uiAutomation
+            .grantRuntimePermission(context.packageName, android.Manifest.permission.POST_NOTIFICATIONS)
+        DownloadNotifications.ensureChannel(context)
+        put("first", "A", DownloadStatus.Queued, startedAt = 1)
+        put("second", "B", DownloadStatus.Queued, startedAt = 2)
+        manager.pauseQueue()
+        awaitPausedText("A")
+
+        manager.cancelFromNotification("first")
+        awaitPausedText("B")
+
+        manager.cancelFromNotification("second")
+        awaitPausedText(null)
+    }
+
+    /** The pause stopped waiting for a drain, and the last book finished after it (#132). */
+    @Test
+    fun aLateDrainStopClearsThePausedNotificationOfAFinishedBook() = runBlocking {
+        InstrumentationRegistry.getInstrumentation().uiAutomation
+            .grantRuntimePermission(context.packageName, android.Manifest.permission.POST_NOTIFICATIONS)
+        DownloadNotifications.ensureChannel(context)
+        put("only", "A", DownloadStatus.Queued, startedAt = 1)
+        manager.pauseQueue()
+        awaitPausedText("A")
+
+        put("only", "A", DownloadStatus.Completed, startedAt = 1)
+        manager.onDrainStopped(DrainRun(UUID.randomUUID(), 0))
+
+        awaitPausedText(null)
+    }
+
+    /** Posting and removing a notification take effect a moment after the call. */
+    private suspend fun awaitPausedText(expected: String?) = withTimeout(5_000) {
+        val notifications = context.getSystemService(NotificationManager::class.java)
+        fun shown() = notifications.activeNotifications
+            .firstOrNull { it.id == DownloadNotifications.PAUSED_NOTIFICATION_ID }
+            ?.notification?.extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString()
+        while (shown() != expected) delay(50)
     }
 
     private suspend fun nextFetch() = withTimeout(5_000) { fetches.receive() }
